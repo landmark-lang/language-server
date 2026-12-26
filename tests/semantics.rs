@@ -1,0 +1,230 @@
+//! Exercise the same isolated worker used by the Tokio scheduler. Keeping
+//! these tests at the process boundary also detects stdout protocol pollution.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use url::Url;
+
+fn sdk() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+fn uri(path: &Path) -> String {
+    Url::from_file_path(path).unwrap().into()
+}
+fn check(roots: &[PathBuf], lib: &Path, files: &[(&Path, &str)]) -> Value {
+    let mut buffers = json!({});
+    for (path, source) in files {
+        buffers[path.to_str().unwrap()] = json!([uri(path), source]);
+    }
+    let job = json!({"roots":roots,"sdk":sdk().join("std"),"lib":lib,"buffers":buffers});
+    let mut child = Command::new(env!("CARGO_BIN_EXE_landmark-language-server"))
+        .arg("--check-snapshot")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&job).unwrap())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let graphs: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let mut result = json!({"diagnostics":{},"facts":{}});
+    for graph in graphs.as_object().unwrap().values() {
+        for key in ["diagnostics", "facts"] {
+            result[key]
+                .as_object_mut()
+                .unwrap()
+                .extend(graph[key].as_object().unwrap().clone());
+        }
+    }
+    result
+}
+
+fn single(source: &str) -> Value {
+    let path = std::env::temp_dir().join("landmark-virtual/src/example.landmark");
+    let result = check(&[], &sdk().join("lib"), &[(&path, source)]);
+    let key = uri(&path);
+    json!({"diagnostics":result["diagnostics"][&key],"facts":result["facts"][&key]})
+}
+
+#[test]
+fn real_packages_and_staged_fixtures_check_without_artifacts() {
+    let result = check(
+        &[
+            sdk().join("compiler/test"),
+            sdk().join("compiler/tests/fixtures"),
+        ],
+        &sdk().join("lib"),
+        &[],
+    );
+    assert_eq!(result["diagnostics"], json!({}));
+}
+
+#[test]
+fn overloads_generic_inference_lifetimes_and_staging() {
+    let source = r#"fn pick(x:int):int{return x;}
+fn pick(x:string):string{return x;}
+fn same[type T](x:T,y:T):T{return x;}
+fn main(){
+    let a=pick("🌊");
+    let b=same(1, true);
+    let c=__object;
+    let d:Context;
+    let e=comptime(1/0);
+    let f=pick(true);
+    let g=ref 3;
+}"#;
+    let report = single(source);
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    for (line, msg) in [
+        (5, "Conflicting types"),
+        (6, "enclosing receiver"),
+        (7, "explicit lifetime"),
+        (8, "division by zero"),
+        (9, "compatible function"),
+        (10, "addressable"),
+    ] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d["range"]["start"]["line"] == line
+                    && d["message"].as_str().unwrap().contains(msg)),
+            "{msg}: {diagnostics:?}"
+        );
+    }
+    let call = report["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["targets"][0].is_object())
+        .unwrap();
+    assert_eq!(call["targets"][0]["range"]["start"]["line"], 1);
+    assert_eq!(call["types"], json!(["string"]));
+    let good =
+        single("fn main(){lifetime region; let p=copy(region,1);let x=comptime(6*7);p.set(x);}");
+    assert!(good["diagnostics"].is_null(), "{good}");
+}
+
+#[test]
+fn member_completion_uses_concrete_type_and_access() {
+    let report = single("fn main(){let p=copy(__local,1); p.deref().");
+    assert!(report["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["members"].as_array().is_some_and(|members| members
+            .iter()
+            .any(|m| m["name"] == "unwrap" && m["detail"] == "fn unwrap(): int"))));
+    let report=single("class C{exclusive secret:int; public visible:int;} type Alias=C; fn main(){let a:Alias; a.secret;}");
+    assert!(
+        report["diagnostics"].to_string().contains("exclusive"),
+        "{report}"
+    );
+    let members = report["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|f| f["members"].as_array())
+        .unwrap();
+    assert!(members.iter().any(|m| m["name"] == "visible"));
+    assert!(!members.iter().any(|m| m["name"] == "secret"));
+}
+
+#[test]
+fn installed_packages_transitive_overlays_lock_and_closed_files() {
+    let root = std::env::temp_dir().join(format!("Landmark project {}", std::process::id()));
+    let lib = root.join("packages");
+    let project = root.join("app");
+    let dependency = lib.join("math/7");
+    let roots = vec![project.clone()];
+    for dir in [&project, &dependency] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+    }
+    fs::write(project.join("config.json"),r#"{"name":"demo","type":"app","dependencies":[{"name":"math","versionCode":7,"version":"^1.0"}]}"#).unwrap();
+    fs::write(
+        dependency.join("config.json"),
+        r#"{"name":"math","versionCode":7,"version":"1.2.3"}"#,
+    )
+    .unwrap();
+    let api = dependency.join("src/api.lmk");
+    let main = project.join("src/main.lmk");
+    let extra = project.join("src/orphan.lmk");
+    fs::write(
+        &main,
+        r#"import "self:helper"; fn main(){let answer:int=wrapper();}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("src/helper.lmk"),
+        r#"import "math:api" as m; fn wrapper():int{return m::get();}"#,
+    )
+    .unwrap();
+    fs::write(&api, "fn get():int{return 42;}").unwrap();
+    fs::write(&extra, "fn unused(){let invalid=__object;}").unwrap();
+    let first = check(&roots, &lib, &[]);
+    assert!(first["diagnostics"][uri(&extra)]
+        .to_string()
+        .contains("enclosing receiver"));
+    fs::remove_file(extra).unwrap();
+    assert_eq!(check(&roots, &lib, &[])["diagnostics"], json!({}));
+    let edited = check(&roots, &lib, &[(&api, "fn get():string{return \"bad\";}")]);
+    assert!(
+        edited["diagnostics"].to_string().contains("Expected int"),
+        "{edited}"
+    );
+    assert!(!project.join("build").exists() && !project.join("dist").exists());
+    assert_eq!(
+        fs::read_to_string(&api).unwrap(),
+        "fn get():int{return 42;}"
+    );
+    fs::write(project.join("lmk.lock"), "{}").unwrap();
+    assert!(check(&roots, &lib, &[])["diagnostics"]
+        .to_string()
+        .contains("lmk.lock"));
+    fs::remove_file(project.join("lmk.lock")).unwrap();
+    fs::write(
+        dependency.join("config.json"),
+        r#"{"name":"math","versionCode":7,"version":"2.0.0"}"#,
+    )
+    .unwrap();
+    assert!(check(&roots, &lib, &[])["diagnostics"]
+        .to_string()
+        .contains("requires ^1.0"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_member_keeps_later_ranges_and_large_documents_are_checked() {
+    let source = "fn main(){let p=copy(__local,1); p.deref().; let bad=__object;}";
+    let report = single(source);
+    let issues = report["diagnostics"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(
+        issues[0]["range"]["start"]["character"],
+        source.find("__object").unwrap()
+    );
+    assert!(report["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["receiver"] == "Option"));
+    let mut large = " ".repeat(2 * 1024 * 1024 + 8);
+    large.push_str("\nfn main(){");
+    for i in 0..45 {
+        large.push_str(&format!("let ctx{i}:Context;\n"));
+    }
+    large.push('}');
+    let report = single(&large);
+    assert_eq!(report["diagnostics"].as_array().unwrap().len(), 45);
+}

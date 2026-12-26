@@ -1,0 +1,183 @@
+//! Exercise the actual child process over Content-Length framed stdio.
+//! Send a complete transcript so debounce timing cannot make tests flaky.
+use lsp_server::Message;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::BufReader,
+    path::Path,
+    process::{Command, Stdio},
+};
+use url::Url;
+
+fn transcript(home: Option<&Path>, messages: Vec<Value>) -> Vec<Value> {
+    // Change only the child's environment so tests can run concurrently.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_landmark-language-server"));
+    command.env_remove("LMK_HOME").env(
+        "LMK_ROOT",
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+    );
+    if let Some(path) = home {
+        command.env("LMK_HOME", path);
+    }
+    let mut child = command
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for mut message in messages {
+        message["jsonrpc"] = json!("2.0");
+        serde_json::from_value::<Message>(message)
+            .unwrap()
+            .write(&mut input)
+            .unwrap();
+    }
+    drop(input);
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut values = vec![];
+    while let Some(msg) = Message::read(&mut output).unwrap() {
+        values.push(serde_json::to_value(msg).unwrap());
+    }
+    assert!(child.wait().unwrap().success());
+    values
+}
+
+#[test]
+fn navigation_and_versioned_diagnostics_across_unsaved_buffers() {
+    let root = env::temp_dir().join(format!("landmark lsp {}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    let file = root.join("src/util.lmk");
+    fs::write(&file, "fn disk(): int {return 1;}").unwrap();
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("std");
+    let main = Url::from_file_path(root.join("src/main.lmk")).unwrap();
+    let dep = Url::from_file_path(file).unwrap();
+    let open = |uri: &Url, text: &str| {
+        json!({"method":"textDocument/didOpen","params":{
+        "textDocument":{"uri":uri,"languageId":"lmk","version":1,"text":text}}})
+    };
+    let change = |uri: &Url, version: i32, text: &str| {
+        json!({"method":"textDocument/didChange","params":{
+        "textDocument":{"uri":uri,"version":version},"contentChanges":[{"text":text}]}})
+    };
+    let query = |id: i32, method: &str, line: u32, character: u32| {
+        json!({"id":id,
+        "method":format!("textDocument/{method}"),"params":{"textDocument":{"uri":main},"position":{"line":line,"character":character}}})
+    };
+    let close =
+        |uri: &Url| json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}});
+    let source="import \"self:util\" as m;\r\nfn main() {\r\n let p: Ref[int];\r\n p.deref();\r\n m::live();\r\n}";
+    let out = transcript(
+        sdk.parent(),
+        vec![
+            json!({"id":1,"method":"initialize","params":{"rootUri":Url::from_directory_path(&root).unwrap(),
+            "capabilities":{}}}),
+            json!({"method":"initialized","params":{}}),
+            open(&main, source),
+            query(2, "completion", 4, 4),
+            open(&dep, "fn draft() {}"),
+            change(&dep, 3, "\nfn live(): int {return 2;}"),
+            change(&dep, 2, "fn stale() {}"),
+            query(3, "definition", 4, 5),
+            query(4, "hover", 4, 6),
+            query(5, "completion", 3, 3),
+            query(6, "definition", 3, 4),
+            close(&dep),
+            query(7, "completion", 4, 4),
+            change(&main, 2, "fn main() { let a = \"🌊\"; let b = null; }"),
+            query(8, "documentSymbol", 0, 0),
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":main,"version":3},
+            "contentChanges":[{"range":{"start":{"line":0,"character":34},"end":{"line":0,"character":38}},"text":"42"}]}}),
+            query(9, "documentSymbol", 0, 0),
+            change(&main, 4, "fn partial() { let p: Ref[int]; p."),
+            query(10, "completion", 0, 34),
+            json!({"id":11,"method":"textDocument/hover","params":{}}),
+            json!({"id":12,"method":"textDocument/unknown","params":{}}),
+            close(&main),
+            json!({"id":13,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+    );
+    fs::remove_dir_all(root).unwrap();
+    let response = |id: i32| out.iter().find(|r| r["id"] == id).unwrap();
+    let result = |id: i32| &response(id)["result"];
+    let labels = |id: i32| {
+        result(id)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["label"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(result(1)["capabilities"]["positionEncoding"], "utf-16");
+    assert_eq!(labels(2), ["disk"]);
+    assert_eq!(result(3)["uri"], dep.as_str());
+    assert_eq!(result(3)["range"]["start"], json!({"line":1,"character":3}));
+    assert_eq!(result(4)["contents"]["value"], "fn live(): int");
+    assert!(labels(5).contains(&"deref"));
+    assert_eq!(
+        result(6)["uri"],
+        Url::from_file_path(sdk.join("lmk/memory.lmk"))
+            .unwrap()
+            .as_str()
+    );
+    assert_eq!(labels(7), ["disk"]);
+    let diagnostics = |version: i32| {
+        &out.iter()
+            .find(|m| m["params"]["uri"] == main.as_str() && m["params"]["version"] == version)
+            .unwrap()["params"]["diagnostics"]
+    };
+    assert_eq!(
+        diagnostics(2)[0]["range"],
+        json!({"start":{"line":0,"character":34},"end":{"line":0,"character":38}})
+    );
+    assert_eq!(diagnostics(3), &json!([]));
+    assert!(labels(10).contains(&"deref"));
+    assert_eq!(response(11)["error"]["code"], -32602);
+    assert_eq!(response(12)["error"]["code"], -32601);
+    assert!(out.iter().any(|m| m["params"]["uri"] == main.as_str()
+        && m["params"]["version"].is_null()
+        && m["params"]["diagnostics"] == json!([])));
+    assert!(result(13).is_null());
+}
+
+#[test]
+fn missing_installation_warns_once_and_keeps_local_features() {
+    let uri = "untitled:example";
+    for home in [
+        None,
+        Some(Path::new("relative")),
+        Some(env::temp_dir().join("missing-landmark-home").as_path()),
+    ] {
+        let out = transcript(
+            home,
+            vec![
+                json!({"id":1,"method":"initialize","params":{"capabilities":{}}}),
+                json!({"method":"initialized","params":{}}),
+                json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri":uri,"languageId":"lmk","version":1,"text":"fn local() {} fn main() { Console::printLine(1); }"}}}),
+                json!({"id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":uri}}}),
+                json!({"id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":uri},"position":{"line":0,"character":37}}}),
+                json!({"id":4,"method":"shutdown","params":null}),
+                json!({"method":"exit"}),
+            ],
+        );
+        let warnings: Vec<_> = out
+            .iter()
+            .filter(|m| m["method"] == "window/showMessage")
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("LMK_HOME"));
+        assert!(out
+            .iter()
+            .any(|r| r["id"] == 2 && r["result"][0]["name"] == "local"));
+        assert!(out.iter().any(|r| r["id"] == 3 && r["result"].is_null()));
+    }
+}

@@ -1,0 +1,38 @@
+# Landmark language server
+
+This standalone Rust project implements LSP over stdio. The VS Code extension launches the native server bundled for the extension host. The server links the sibling compiler's frontend library. Its editor index stays available during a semantic check and when the source cannot be parsed.
+
+## Build and test
+
+Keep `compiler`, `std`, `lib`, `language-server` and `vscode-extension` alongside each other. From this directory, use a current stable Rust toolchain.
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+LMK_HOME="$(cd .. && pwd)" cargo run --locked -- --stdio
+```
+
+The last command waits for an LSP client. The binary accepts `--version`. Only LSP frames go to stdout in a server session. The private `--check-snapshot` worker reads a JSON job on stdin and returns graph results on stdout.
+
+Set `LMK_HOME` to the absolute installation directory of Landmark in the process launching the server. The standard library is read from `$LMK_HOME/std` and its entry point is `$LMK_HOME/std/std.lmk`. If the variable is missing or invalid, the server warns once and keeps local syntax, completion and navigation available. Restart the editor after changing its environment.
+
+Send workspace folders or a root URI during initialization. Installed packages default to `$LMK_HOME/lib`. An absolute `initializationOptions.packageLibrary` overrides `LMK_LIB`, which overrides that default.
+
+The SDK supplies the prelude. Installed dependencies keep their own versioned namespace identities. The server reads package manifests and verifies an existing `lmk.lock` through the compiler library. It never installs packages, invokes a native compiler, runs build hooks or writes checksums, generated code or binaries. Mandatory Landmark `comptime` evaluation runs in the worker using the compiler's interpreter.
+
+## Editing and scheduling
+
+1. `main.rs` owns the stdio loop, open versions, pending requests and diagnostic publication. `text.rs` converts byte offsets to half-open UTF-16 ranges and applies edit batches atomically. Opens and saves are immediate. A 75 ms typing delay coalesces consecutive changes.
+2. `analysis.rs` indexes declarations, receiver types, imports and lexical scopes directly from frontend tokens. `diagnostics.rs` handles delimiter recovery and parser diagnostics. Very deep, long or oversized inputs skip the foreground recursive parser. The fast pass bounds cascades, and the background pass checks the full source.
+3. `workspace.rs` resolves direct imports for immediate completion and navigation. `project.rs` locates the source root and package manifest. The prelude comes from `std.lmk`. Open buffers take precedence over disk, including in imported modules.
+4. `scheduler.rs` uses Tokio to manage asynchronous subprocess I/O, cancellation and timeouts. Each generation owns a disposable child. Replacing a job cancels the old child. Only the current generation can publish results. Ordinary edits recheck every cached root that read the file. Changes to import paths, opened files, manifests, locks or watched sources trigger rediscovery.
+5. `check.rs` discovers package sources, checks entry points first and visits remaining files independently. Rayon uses at most four workers for independent graphs. Each graph has its own parser, AST arena, type registry and evaluator. The read-only parser provider handles recursive imports from the exact overlay. Synthetic member names and closing delimiters are confined to scratch text, and their offsets are projected back to the user's buffer.
+6. The compiler's `emitter::check` shares declaration resolution, concrete specialization, conversions, visibility, lifetime rules and mandatory staging with builds. It records inferred types, selected declarations and available members, and resumes after failed statements. Independent declarations and concrete methods receive diagnostics even if unused. Generic bodies are checked at their concrete instantiations.
+7. `features.rs` uses compiler results for chained member suggestions, overloaded definitions and hover types. While a check is pending, queries wait up to 220 ms for typed results, then use the lexical index. A cancellation request removes its pending query. The outline is always available independently.
+
+## Boundaries and verification
+
+Incomplete input may have only lexical information until enough of the graph parses. The worker has a 30-second deadline. Failures leave editing functional and are reported to the client. Native ABI compatibility, C compilation, linking and runtime behavior still require a build. The VSIX contains the native server and client. All standard library sources come from the local Landmark installation.
+
+The Rust tests cover malformed prefixes, Unicode edits, project overlays, diagnostics after the old size and count thresholds, cache invalidation, generic inference, access restrictions, overloads, lifetime contexts, staged failures and a real stdio session. The extension's `test/extension.cjs` runs in a VS Code Extension Development Host and checks user-visible behavior, including unopened files and restart.
