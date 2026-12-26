@@ -5,6 +5,7 @@ use crate::uri::FileUri;
 use crate::{
     analysis::{Analysis, Import},
     diagnostics::issue,
+    project,
     text::Text,
 };
 use lsp_types::{Diagnostic, TextDocumentContentChangeEvent, Uri as Url};
@@ -52,7 +53,7 @@ impl Workspace {
             if let Some(text) = read_file(&path) {
                 let entry = Analysis::dependency(&text, "std::std");
                 for import in &entry.imports {
-                    if let Some(file) = ws.resolve(&path, import) {
+                    if let Some(file) = ws.resolve(&path, import, path.parent()) {
                         if ws.load(&file) {
                             ws.prelude.push(file);
                         }
@@ -63,25 +64,29 @@ impl Workspace {
         ws
     }
 
-    fn namespace(&self, path: &Path) -> String {
-        // Reserved built-in declarations belong to specific SDK modules.
-        if let Some(relative) = self
-            .sdk
-            .as_ref()
-            .and_then(|sdk| path.strip_prefix(sdk).ok())
-        {
-            return format!(
-                "std::{}",
-                relative
-                    .with_extension("")
-                    .to_string_lossy()
-                    .replace(['/', '\\'], "::")
-            );
-        }
-        "editor".into()
+    /// Resolve the namespace once per snapshot. The parser, import links and
+    /// completion candidates must agree even if a different SDK is installed.
+    fn index_file(&self, path: &Path, text: &Text, open: bool) -> Analysis {
+        let standard = project::standard_root(path, self.sdk.as_deref());
+        let namespace = standard
+            .and_then(|root| path.strip_prefix(root).ok())
+            .map(|relative| project::namespace("std", relative))
+            .unwrap_or_else(|| "editor".into());
+        let mut index = if open {
+            Analysis::new(text, &namespace)
+        } else {
+            Analysis::dependency(text, &namespace)
+        };
+        index.standard_root = standard.map(Path::to_owned);
+        index
     }
 
-    pub(crate) fn resolve(&self, doc: &Path, import: &Import) -> Option<Url> {
+    pub(crate) fn resolve(
+        &self,
+        doc: &Path,
+        import: &Import,
+        standard: Option<&Path>,
+    ) -> Option<Url> {
         let name = &import.path;
         if name == "self:main"
             || name
@@ -92,10 +97,10 @@ impl Workspace {
         }
         let package;
         let (base, relative, root) = if let Some(module) = name.strip_prefix("std:") {
-            let sdk = self.sdk.as_deref()?;
+            let sdk = standard.or(self.sdk.as_deref())?;
             (sdk, module, sdk)
         } else {
-            let src = crate::project::source_root(doc, &self.roots)?;
+            let src = standard.or_else(|| project::source_root(doc, &self.roots))?;
             if let Some(module) = name.strip_prefix("self:") {
                 (src, module, src)
             } else if let Some((dependency, module)) = name.split_once(':') {
@@ -137,7 +142,7 @@ impl Workspace {
         let Some(text) = read_file(&path) else {
             return false;
         };
-        let analysis = Analysis::dependency(&text, &self.namespace(&path));
+        let analysis = self.index_file(&path, &text, false);
         self.index.insert(uri.clone(), analysis);
         true
     }
@@ -166,7 +171,7 @@ impl Workspace {
         let buffer = self.open.get(uri)?;
         let version = buffer.version;
         let path = uri.to_file_path().unwrap_or_default();
-        let index = Analysis::new(&buffer.text, &self.namespace(&path));
+        let index = self.index_file(&path, &buffer.text, true);
         self.index.insert(uri.clone(), index);
         let diagnostics = self.relink(uri);
         Some((version, diagnostics))
@@ -180,9 +185,10 @@ impl Workspace {
         let mut diagnostics = index.diagnostics.clone();
         let mut links = vec![];
         for import in &index.imports {
-            if let Some(file) = self.resolve(&path, import) {
+            if let Some(file) = self.resolve(&path, import, index.standard_root.as_deref()) {
                 links.push((import.alias.clone(), file));
-            } else if (import.path.starts_with("std:") && self.sdk.is_some())
+            } else if (import.path.starts_with("std:")
+                && (index.standard_root.is_some() || self.sdk.is_some()))
                 || ((import.path.starts_with("self:") || !import.path.contains(':'))
                     && self.roots.iter().any(|r| path.starts_with(r)))
             {

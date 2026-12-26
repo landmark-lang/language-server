@@ -103,7 +103,12 @@ impl Workspace {
                     .map(|(_, url)| url),
             );
         }
-        if alias.is_none() {
+        if alias.is_none()
+            && self
+                .index
+                .get(uri)
+                .is_none_or(|i| i.standard_root.is_none())
+        {
             files.extend(self.prelude.iter().filter(|u| *u != uri));
         }
         for file in files {
@@ -189,7 +194,7 @@ impl Workspace {
                 if let Some(path) = uri
                     .to_file_path()
                     .ok()
-                    .and_then(|file| self.resolve(&file, imp))
+                    .and_then(|file| self.resolve(&file, imp, index.standard_root.as_deref()))
                 {
                     return json!({"uri":path,"range":Range::default()});
                 }

@@ -1,7 +1,44 @@
 //! Shared project layout for the fast index and the semantic worker. Package
 //! names and version constraints are always checked by the compiler library.
-use landmark_frontend::config::PackageManifest;
+use landmark_frontend::{config::PackageManifest, resolver::uri_to_namespace_id};
 use std::path::{Path, PathBuf};
+
+/// Identify the library that owns this file, independently of the SDK used
+/// by applications. A checkout can have any directory name and may be opened
+/// through a symlink. Keep the editor's spelling for unsaved import overlays.
+pub fn standard_root<'a>(file: &'a Path, installed: Option<&Path>) -> Option<&'a Path> {
+    for dir in file.parent()?.ancestors() {
+        // A regular package may itself contain modules called std and core.
+        if Some(dir) != installed && dir.join("config.json").is_file() {
+            break;
+        }
+        if Some(dir) == installed
+            || (dir.join("std.lmk").is_file() && dir.join("lmk/core.lmk").is_file())
+        {
+            // A new document may exist only in the editor. Check its parent
+            // in that case, but never grant a symlink out of the tree a
+            // reserved namespace.
+            let target = match file.canonicalize() {
+                Ok(path) => path,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    file.parent()?.canonicalize().ok()?
+                }
+                _ => return None,
+            };
+            return target.starts_with(dir.canonicalize().ok()?).then_some(dir);
+        }
+    }
+    None
+}
+
+/// Use the same module spelling as a compiler import, including case folding.
+pub fn namespace(package: &str, relative: &Path) -> String {
+    let module = relative
+        .with_extension("")
+        .to_string_lossy()
+        .replace('\\', "/");
+    format!("{package}::{}", uri_to_namespace_id(&module).to_lowercase())
+}
 
 pub fn source_root<'a>(path: &'a Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
     let workspace = roots

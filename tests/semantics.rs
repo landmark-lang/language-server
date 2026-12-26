@@ -228,3 +228,52 @@ fn partial_member_keeps_later_ranges_and_large_documents_are_checked() {
     let report = single(&large);
     assert_eq!(report["diagnostics"].as_array().unwrap().len(), 45);
 }
+
+#[test]
+fn check_a_separate_standard_library_with_unsaved_imports() {
+    // Exercise every built-in declaration independently, including modules
+    // outside the prelude. Keep the installed SDK unchanged for comparison.
+    fn copy_modules(src: &Path, dst: &Path, paths: &mut Vec<PathBuf>) {
+        fs::create_dir_all(dst).unwrap();
+        for item in fs::read_dir(src).unwrap() {
+            let item = item.unwrap();
+            if item.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let target = dst.join(item.file_name());
+            if item.file_type().unwrap().is_dir() {
+                copy_modules(&item.path(), &target, paths);
+            } else if target.extension().is_some_and(|ext| ext == "lmk") {
+                fs::copy(item.path(), &target).unwrap();
+                paths.push(target);
+            }
+        }
+    }
+    let root = std::env::temp_dir().join(format!("landmark std {}", std::process::id()));
+    let mut paths = vec![];
+    copy_modules(&sdk().join("std"), &root, &mut paths);
+    let sources: Vec<_> = paths
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    let mut files: Vec<_> = paths
+        .iter()
+        .zip(&sources)
+        .map(|(p, s)| (p.as_path(), s.as_str()))
+        .collect();
+    let draft = root.join("lmk/draft.lmk");
+    let consumer = root.join("consumer.lmk");
+    files.push((&draft, "final class WorkingCopy;"));
+    files.push((
+        &consumer,
+        "import \"std:lmk/draft\"; fn useDraft(x: WorkingCopy) {}",
+    ));
+    let result = check(&[], &sdk().join("lib"), &files);
+    assert_eq!(result["diagnostics"], json!({}));
+    let wrong = check(&[], &sdk().join("lib"), &[(&consumer, "final class int;")]);
+    assert_eq!(
+        wrong["diagnostics"][uri(&consumer)][0]["code"],
+        "PARSE-CLASS-002"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

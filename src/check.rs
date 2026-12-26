@@ -312,24 +312,30 @@ impl Job {
         visited: &mut Vec<PathBuf>,
     ) -> Result<(), String> {
         visited.push(entry.to_owned());
-        let src = project::source_root(entry, &self.roots).ok_or("Missing source root")?;
-        let package = src.parent().filter(|_| src.ends_with("src")).unwrap_or(src);
-        let manifest = project::manifest(src)?;
-        if package.join("lmk.lock").is_file() {
-            packages::verify(package, &self.lib, &manifest)?;
-        }
-        let app = manifest.r#type == "app" && entry == src.join("main.lmk");
-        let namespace = if let Ok(relative) = entry.strip_prefix(&self.sdk) {
-            format!("std::{}", module_name(relative))
+        // The SDK used by this graph follows the entry, never another open
+        // document. Relative imports and std: imports must share an identity.
+        let standard = project::standard_root(entry, Some(&self.sdk));
+        let (src, package, manifest) = if let Some(root) = standard {
+            let manifest = landmark_frontend::config::PackageManifest {
+                name: "std".into(),
+                ..Default::default()
+            };
+            (root, root, manifest)
         } else {
-            format!(
-                "{}::{}",
-                manifest.name,
-                module_name(entry.strip_prefix(src).unwrap_or(entry))
-            )
+            let src = project::source_root(entry, &self.roots).ok_or("Missing source root")?;
+            let package = src.parent().filter(|_| src.ends_with("src")).unwrap_or(src);
+            let manifest = project::manifest(src)?;
+            if package.join("lmk.lock").is_file() {
+                packages::verify(package, &self.lib, &manifest)?;
+            }
+            (src, package, manifest)
         };
+        let app = manifest.r#type == "app" && entry == src.join("main.lmk");
+        let namespace =
+            project::namespace(&manifest.name, entry.strip_prefix(src).unwrap_or(entry));
+        let sdk = standard.unwrap_or(&self.sdk).to_owned();
         let paths = CompilerPaths {
-            std: portable(&self.sdk),
+            std: portable(&sdk),
             lib: portable(&self.lib),
             ..Default::default()
         };
@@ -345,7 +351,7 @@ impl Job {
             let raw = if let Some((_, text)) = open {
                 text.clone()
             } else {
-                if ![&allowed, &job.sdk, &job.lib]
+                if ![&allowed, &sdk, &job.lib]
                     .iter()
                     .any(|root| project::inside(&path, root))
                 {
@@ -491,12 +497,6 @@ impl Job {
 fn portable(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-fn module_name(path: &Path) -> String {
-    portable(&path.with_extension(""))
-        .replace('/', "::")
-        .to_lowercase()
-}
-
 /// One short-lived process per generation. A bounded pool avoids multiplying
 /// large parser stacks by the full hardware thread count on a many-core host.
 pub fn worker() -> crate::Result<()> {

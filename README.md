@@ -17,6 +17,8 @@ The last command waits for an LSP client. The binary accepts `--version`. Only L
 
 Set `LMK_HOME` to the absolute installation directory of Landmark in the process launching the server. The standard library is read from `$LMK_HOME/std` and its entry point is `$LMK_HOME/std/std.lmk`. If the variable is missing or invalid, the server warns once and keeps local syntax, completion and navigation available. Restart the editor after changing its environment.
 
+When editing the standard library itself, the server recognizes a source tree by its `std.lmk` and `lmk/core.lmk` files. Within that tree, a file's relative path determines its reserved namespace and `std:` imports resolve against the same checkout. Ordinary packages still use the installed SDK, even in the same workspace.
+
 Send workspace folders or a root URI during initialization. Installed packages default to `$LMK_HOME/lib`. An absolute `initializationOptions.packageLibrary` overrides `LMK_LIB`, which overrides that default.
 
 The SDK supplies the prelude. Installed dependencies keep their own versioned namespace identities. The server reads package manifests and verifies an existing `lmk.lock` through the compiler library. It never installs packages, invokes a native compiler, runs build hooks or writes checksums, generated code or binaries. Mandatory Landmark `comptime` evaluation runs in the worker using the compiler's interpreter.

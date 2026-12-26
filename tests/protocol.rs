@@ -181,3 +181,72 @@ fn missing_installation_warns_once_and_keeps_local_features() {
         assert!(out.iter().any(|r| r["id"] == 3 && r["result"].is_null()));
     }
 }
+
+#[test]
+fn checkout_namespaces_are_local_to_the_library() {
+    let home = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = env::temp_dir().join(format!("landmark namespace {}", std::process::id()));
+    let checkout = dir.join("development copy");
+    fs::create_dir_all(checkout.join("lmk")).unwrap();
+    for file in ["std.lmk", "lmk/core.lmk", "lmk/base.lmk"] {
+        fs::copy(home.join("std").join(file), checkout.join(file)).unwrap();
+    }
+    let core = Url::from_file_path(checkout.join("lmk/core.lmk")).unwrap();
+    let base = Url::from_file_path(checkout.join("lmk/base.lmk")).unwrap();
+    let wrong = Url::from_file_path(checkout.join("lmk/wrong.lmk")).unwrap();
+    let user = Url::from_file_path(dir.join("std/lmk/core.lmk")).unwrap();
+    let open = |uri: &Url, text: &str| {
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":uri,"languageId":"lmk","version":1,"text":text}}})
+    };
+    let definition = |id: i32, uri: &Url| {
+        json!({"id":id,"method":"textDocument/definition","params":{
+            "textDocument":{"uri":uri},"position":{"line":0,"character":12}}})
+    };
+    for installed in [None, Some(home)] {
+        let out = transcript(
+            installed,
+            vec![
+                json!({"id":1,"method":"initialize","params":{"capabilities":{},
+                "rootUri":Url::from_directory_path(&dir).unwrap()}}),
+                json!({"method":"initialized","params":{}}),
+                open(
+                    &core,
+                    &fs::read_to_string(checkout.join("lmk/core.lmk")).unwrap(),
+                ),
+                open(
+                    &base,
+                    &fs::read_to_string(checkout.join("lmk/base.lmk")).unwrap(),
+                ),
+                open(&wrong, "base From[type T] {}"),
+                open(&user, "import \"std:lmk/core\";\nfinal class int;"),
+                definition(2, &base),
+                definition(3, &user),
+                json!({"id":4,"method":"shutdown","params":null}),
+                json!({"method":"exit"}),
+            ],
+        );
+        let diagnostics = |uri: &Url| {
+            &out.iter()
+                .find(|m| m["params"]["uri"] == uri.as_str())
+                .unwrap()["params"]["diagnostics"]
+        };
+        assert_eq!(diagnostics(&core), &json!([]));
+        assert_eq!(diagnostics(&base), &json!([]));
+        assert_eq!(diagnostics(&wrong)[0]["code"], "PARSE-BASE-002");
+        assert_eq!(diagnostics(&user)[0]["code"], "PARSE-CLASS-002");
+        let result = |id: i32| &out.iter().find(|m| m["id"] == id).unwrap()["result"];
+        assert_eq!(result(2)["uri"], core.as_str());
+        if let Some(root) = installed {
+            assert_eq!(
+                result(3)["uri"],
+                Url::from_file_path(root.join("std/lmk/core.lmk"))
+                    .unwrap()
+                    .as_str()
+            );
+        } else {
+            assert!(result(3).is_null());
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -44,6 +44,8 @@ pub struct Import {
 
 #[derive(Default)]
 pub struct Analysis {
+    /// A standard module imports from its own tree and has no implicit prelude.
+    pub standard_root: Option<std::path::PathBuf>,
     pub tokens: Vec<Token>,
     pub symbols: Vec<Symbol>,
     pub imports: Vec<Import>,

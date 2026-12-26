@@ -134,7 +134,9 @@ pub fn syntax(
     parser.tokens = tokens;
     let mut arena = AstArena::new();
     let root = arena.init_ast(AstKind::Namespace, namespace, None, None, 1, 1);
-    arena.get_mut(root).unwrap().alias = namespace.into();
+    let node = arena.get_mut(root).unwrap();
+    node.alias = namespace.into();
+    node.id = namespace.into();
     while parser.next().kind != K::Eof && errors.len() < 40 {
         let i = parser.cursor;
         let result = match parser.next().kind {
