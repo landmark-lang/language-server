@@ -77,7 +77,7 @@ impl Workspace {
         owner: Option<&str>,
         alias: Option<&str>,
     ) -> Vec<Candidate<'a>> {
-        use landmark_frontend::ast::{SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL};
+        use landmark_frontend::resolver::access::Access;
         let caller = self
             .open
             .get(uri)
@@ -119,9 +119,12 @@ impl Workspace {
                 if symbol.owner.as_deref() != owner {
                     continue;
                 }
-                if (symbol.scope & (SCOPE_INTERNAL | SCOPE_EXCLUSIVE) != 0 && file != uri)
-                    || (symbol.scope & (SCOPE_CLASSIFIED | SCOPE_EXCLUSIVE) != 0
-                        && (owner.is_none() || caller != owner))
+                if Access::denied(
+                    symbol.scope,
+                    file == uri,
+                    owner.is_some() && caller == owner,
+                )
+                .is_some()
                 {
                     continue;
                 }
@@ -233,6 +236,7 @@ impl Workspace {
         let before = if word.is_some() { at } else { after };
         if completion && before > 0 && ts[before - 1].kind == K::Annotation {
             return json!([
+                {"label":"stringify","detail":"Convert a final array literal element by element using as string","kind":Item::KEYWORD},
                 {"label":"operator","detail":"Associate a base method with an operator","kind":Item::KEYWORD},
                 {"label":"native","detail":"Bind a runtime function","kind":Item::KEYWORD},
                 {"label":"intrinsic","detail":"Bind a compiler intrinsic","kind":Item::KEYWORD}
@@ -253,7 +257,8 @@ impl Workspace {
             .semantic
             .facts
             .get(uri)
-            .and_then(|facts| facts.iter().find(|f| f.range.start == site));
+            .and_then(|facts| facts.iter().find(|f| f.range.start == site))
+            .or_else(|| index.inferred.get(&site));
         if definition {
             if let Some(fact) = fact.filter(|f| !f.targets.is_empty()) {
                 return if fact.targets.len() == 1 {
@@ -275,12 +280,15 @@ impl Workspace {
                         .collect(),
                 );
             }
-            if definition {
-                if let Some(m) = members
-                    .iter()
-                    .find(|m| word.is_some_and(|w| w.value == m.name))
-                {
+            if let Some(m) = members
+                .iter()
+                .find(|m| word.is_some_and(|w| w.value == m.name))
+            {
+                if definition {
                     return json!(m.location);
+                }
+                if !completion {
+                    return json!({"contents":{"language":"lmk","value":m.detail},"range":buffer.text.range(start(&ts[at]),end(&ts[at]))});
                 }
             }
         }
@@ -329,7 +337,8 @@ impl Workspace {
                     .visible(uri, offset, None, None)
                     .into_iter()
                     .find(|c| c.symbol.name == *name)
-                    .and_then(|c| c.symbol.ty.as_deref());
+                    .and_then(|c| c.symbol.ty.as_deref())
+                    .map(|ty| ty.split('[').next().unwrap());
             }
             if owner.is_none() && alias.is_none() {
                 return if completion { json!([]) } else { Value::Null };

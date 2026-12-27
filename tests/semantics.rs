@@ -277,3 +277,44 @@ fn check_a_separate_standard_library_with_unsaved_imports() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn check_open_standard_methods_and_their_member_sites() {
+    let file = sdk().join("std/lmk/core.lmk");
+    let source = format!(
+        "{}\n{}",
+        fs::read_to_string(&file).unwrap(),
+        r#"
+class Inner {public number:int; exclusive key:int; public fn read(this):int{return this.number;}}
+class Outer {
+    public inner:Inner;
+    public fn get(this):Inner{return this.inner;}
+    public fn inspect(this){
+        let n = this.get().number;
+        n = this.inner.read();
+        let bad = this.inner.key;
+        let good = this.inner.read();
+    }
+}"#
+    );
+    let report = check(&[], &sdk().join("lib"), &[(&file, &source)]);
+    let diagnostics = report["diagnostics"][uri(&file)].to_string();
+    assert!(
+        diagnostics.contains("mutable location") && diagnostics.contains("exclusive Inner.key"),
+        "{diagnostics}"
+    );
+    let facts = report["facts"][uri(&file)].as_array().unwrap();
+    for name in ["number;", "read();"] {
+        let offset = source.rfind(name).unwrap();
+        let line = source[..offset].matches('\n').count();
+        let col = source[..offset].rsplit('\n').next().unwrap().len();
+        assert!(
+            facts.iter().any(
+                |f| f["range"]["start"] == json!({"line":line,"character":col})
+                    && f["types"] == json!(["int"])
+                    && f["receiver"] == "Inner"
+            ),
+            "{name}"
+        );
+    }
+}

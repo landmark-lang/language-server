@@ -83,9 +83,16 @@ impl Report {
             }
         }
         for (uri, facts) in &other.facts {
-            self.facts
-                .entry(uri.clone())
-                .or_insert_with(|| facts.clone());
+            // A program visits only the SDK methods it calls. Its partial
+            // results must not hide other methods checked in the SDK tab.
+            let all = self.facts.entry(uri.clone()).or_default();
+            let mut known: BTreeSet<_> = all.iter().map(|f| f.range.start).collect();
+            all.extend(
+                facts
+                    .iter()
+                    .filter(|f| known.insert(f.range.start))
+                    .cloned(),
+            );
         }
     }
 }
@@ -345,13 +352,14 @@ impl Job {
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
         let loaded = sources.clone();
         let allowed = src.to_path_buf();
+        let graph_sdk = sdk.clone();
         parser.use_sources(move |file| {
             let path = PathBuf::from(file);
             let open = job.buffers.get(&path);
             let raw = if let Some((_, text)) = open {
                 text.clone()
             } else {
-                if ![&allowed, &sdk, &job.lib]
+                if ![&allowed, &graph_sdk, &job.lib]
                     .iter()
                     .any(|root| project::inside(&path, root))
                 {
@@ -417,7 +425,14 @@ impl Job {
                 }
             }
         } else {
-            visited.extend(sources.keys().cloned());
+            // Imported standard modules are checked lazily. An open SDK
+            // document still needs its own pass over uncalled methods.
+            visited.extend(
+                sources
+                    .keys()
+                    .filter(|path| !self.buffers.contains_key(*path) || !path.starts_with(&sdk))
+                    .cloned(),
+            );
         }
         let location = |node: &AstNode| -> Option<Location> {
             let source = sources.get(Path::new(&node.source))?;

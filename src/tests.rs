@@ -152,3 +152,123 @@ fn recovery_is_bounded_and_keeps_compiler_import_checks() {
         assert!(!index.diagnostics.is_empty(), "{code}");
     }
 }
+
+#[test]
+fn chains_and_permissions_survive_unspecialized_and_partial_bodies() {
+    let mut ws = Workspace::default();
+    let uri: Url = "untitled:chains".parse().unwrap();
+    let source = r#"class Child {
+    public value: int;
+    exclusive hidden: int;
+    exclusive fn secret(this): int {return this.hidden;}
+    public fn read(this): int {return this.value;}
+}
+class Cell[type T] {
+    public value: T;
+    public fn get(this): T { return this.value; }
+}
+class Parent[type T] {
+    public child: Child;
+    public link: Cell[Child];
+    public fn fetch(this): Child { return this.child; }
+    public fn inspect(this) {
+        let n = this.child.value;
+        n += 1;
+        this.child.value = 2;
+        let privateField = this.fetch().hidden;
+        let privateCall = this.child.secret();
+        let nested = this.link.get().read();
+        let viaCall = this.fetch().value;
+        let mut count = this.child.read();
+        count = 1;
+        let local = this.fetch();
+        local."#;
+    let pos = |s: &str| {
+        Text::new(source.into()).position(source.find(s).unwrap() + s.rfind('.').unwrap() + 1)
+    };
+    ws.open.insert(
+        uri.clone(),
+        Buffer {
+            text: Text::new(source.into()),
+            version: 1,
+        },
+    );
+    let issues = ws.analyze(&uri).unwrap().1;
+    let messages: Vec<_> = issues.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.contains("mutable location"))
+            .count(),
+        2,
+        "{messages:?}"
+    );
+    assert!(
+        messages.contains(&"Cannot access exclusive Child.hidden"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.contains(&"Cannot access exclusive Child.secret"),
+        "{messages:?}"
+    );
+    for chain in [
+        "this.child.value",
+        "this.fetch().value",
+        "this.child.read",
+        "this.link.get().read",
+    ] {
+        let hover = ws.query("textDocument/hover", &uri, pos(chain));
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .is_some_and(|v| v.contains("int")),
+            "{chain} {hover}"
+        );
+        let target = ws.query("textDocument/definition", &uri, pos(chain));
+        assert_eq!(target["uri"], uri.as_str(), "{chain} {target}");
+    }
+    let point = ws.open[&uri].text.position(source.len());
+    let completion = ws.query("textDocument/completion", &uri, point);
+    let labels: Vec<_> = completion
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["read", "value"]);
+}
+
+#[test]
+fn generic_library_method_cannot_reach_exclusive_string_helper() {
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("std");
+    let path = sdk.join("collection/linear.lmk");
+    let uri = Url::from_file_path(&path).unwrap();
+    let mut ws = Workspace::new(vec![sdk], None);
+    let source = fs::read_to_string(path).unwrap().replace(
+        "public fn pop(mut this): Option[T] {",
+        r#"public fn pop(mut this): Option[T] {
+        let s = "hello";
+        s.equalRange(0, 1, s);
+        s = "changed";"#,
+    );
+    ws.open.insert(
+        uri.clone(),
+        Buffer {
+            text: Text::new(source),
+            version: 1,
+        },
+    );
+    let issues = ws.analyze(&uri).unwrap().1;
+    assert!(
+        issues
+            .iter()
+            .any(|d| d.message == "Cannot access exclusive string.equalRange"),
+        "{issues:?}"
+    );
+    assert!(issues
+        .iter()
+        .any(|d| d.message.contains("mutable location")));
+}

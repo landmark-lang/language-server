@@ -33,6 +33,9 @@ pub struct Symbol {
     pub scope: u32,
     pub local: Option<RangeInclusive<usize>>,
     pub ty: Option<String>,
+    pub writable: bool,
+    /// Generic names in declaration order, used before specialization.
+    pub parameters: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -47,6 +50,8 @@ pub struct Analysis {
     /// A standard module imports from its own tree and has no implicit prelude.
     pub standard_root: Option<std::path::PathBuf>,
     pub tokens: Vec<Token>,
+    pub pairs: Vec<Option<usize>>,
+    pub inferred: std::collections::BTreeMap<lsp_types::Position, crate::check::Fact>,
     pub symbols: Vec<Symbol>,
     pub imports: Vec<Import>,
     pub diagnostics: Vec<Diagnostic>,
@@ -61,6 +66,7 @@ impl Analysis {
     /// import should never invoke the recursive parser on every dependency.
     pub fn dependency(text: &Text, namespace: &str) -> Self {
         let mut result = Self::snapshot(text, namespace, false);
+        result.pairs.clear();
         result.tokens.clear();
         result.tokens.shrink_to_fit();
         result.diagnostics.clear();
@@ -118,6 +124,7 @@ impl Analysis {
             ..Self::default()
         };
         index.scan(text, &pairs, complete);
+        index.pairs = pairs;
 
         index
     }
@@ -132,8 +139,8 @@ impl Analysis {
             .map(|t| t.value.clone())
     }
 
-    /// Identify only the outer nominal type. This supplies useful member
-    /// suggestions without guessing generic substitutions or running code.
+    /// Keep nested type arguments so a chain can carry a receiver's type
+    /// parameters through fields and method results on an incomplete edit.
     fn nominal(&self, mut i: usize) -> Option<String> {
         if matches!(self.kind(i), K::Mutable | K::Reference) {
             i += 1;
@@ -141,7 +148,24 @@ impl Analysis {
         if self.kind(i + 1) == K::StaticReference && self.name(i)?.starts_with(char::is_lowercase) {
             i += 2;
         }
-        self.name(i)
+        let mut name = self.name(i)?;
+        if self.kind(i + 1) == K::LBracket {
+            let mut depth = 0;
+            for t in self.tokens.iter().skip(i + 1).take(128) {
+                match t.kind {
+                    K::LBracket if depth < 12 => depth += 1,
+                    K::RBracket => depth -= 1,
+                    K::Identifier | K::Self_ | K::Comma => {}
+                    _ => return self.name(i),
+                }
+                name.push_str(&t.value);
+                if depth == 0 {
+                    return Some(name);
+                }
+            }
+            return self.name(i);
+        }
+        Some(name)
     }
 
     fn detail(&self, text: &Text, a: usize, b: usize) -> String {
@@ -226,6 +250,8 @@ impl Analysis {
             let mut ty = None;
             let mut member = None;
             let mut instance = false;
+            let mut writable = false;
+            let mut parameters = vec![];
             let mut visibility = local;
             let mut signature_end = None;
             let mut body = None;
@@ -240,6 +266,13 @@ impl Analysis {
                     let Some(name) = self.name(name_at) else {
                         continue;
                     };
+                    if self.kind(name_at + 1) == K::LBracket {
+                        let last = pairs[name_at + 1].unwrap_or(stop);
+                        parameters = (name_at + 2..last)
+                            .filter(|&k| self.kind(k) == K::TypeDeclaration)
+                            .filter_map(|k| self.name(k + 1))
+                            .collect();
+                    }
                     if self.kind(stop) == K::LBrace {
                         owners.insert(stop, name);
                         if t.kind == K::Enum {
@@ -275,6 +308,7 @@ impl Analysis {
                         instance = self.kind(open + 1) == K::This
                             || (self.kind(open + 1) == K::Mutable
                                 && self.kind(open + 2) == K::This);
+                        writable = instance && self.kind(open + 1) == K::Mutable;
                         let close = pairs[open].filter(|&k| k <= stop).unwrap_or(stop);
                         if self.kind(close + 1) == K::Colon {
                             ty = self.nominal(close + 2);
@@ -311,6 +345,9 @@ impl Analysis {
                                     nominal.as_deref().unwrap_or("?")
                                 ),
                                 ty: nominal,
+                                parameters: vec![],
+                                writable: self.kind(p + 2) == K::Mutable
+                                    || self.kind(p - 1) == K::Mutable,
                             });
                         }
                     }
@@ -330,6 +367,7 @@ impl Analysis {
                 K::Let => {
                     if next == K::Mutable {
                         name_at += 1;
+                        writable = true;
                     }
                     if self.kind(name_at) != K::Identifier {
                         continue;
@@ -391,6 +429,12 @@ impl Analysis {
                     name_at = i;
                     member = owner;
                     instance = true;
+                    writable = !self.tokens[..i]
+                        .iter()
+                        .rev()
+                        .take_while(|t| !matches!(t.kind, K::Semicolon | K::LBrace | K::RBrace))
+                        .take(8)
+                        .any(|t| t.kind == K::Final);
                     ty = self.nominal(i + 2);
                     signature_end = Some(self.boundary(i + 1));
                     Kind::FIELD
@@ -421,6 +465,8 @@ impl Analysis {
                 ty,
                 owner: member,
                 instance,
+                writable,
+                parameters,
                 scope: self.modifiers(i),
                 local: visibility,
                 selection: text.range(start(ident), end(ident)),

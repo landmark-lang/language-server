@@ -205,6 +205,8 @@ impl Workspace {
         self.links.insert(uri.clone(), links);
         self.prune();
 
+        let inferred = self.infer(uri, &mut diagnostics);
+        self.index.get_mut(uri).unwrap().inferred = inferred;
         diagnostics
     }
 

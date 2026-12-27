@@ -8,6 +8,8 @@ mod analysis;
 mod check;
 mod diagnostics;
 mod features;
+mod format;
+mod inference;
 mod project;
 mod scheduler;
 #[cfg(test)]
@@ -20,8 +22,8 @@ use crate::uri::FileUri;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::{
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentSymbolParams,
-    PublishDiagnosticsParams, TextDocumentPositionParams, Uri as Url,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
+    DocumentSymbolParams, PublishDiagnosticsParams, TextDocumentPositionParams, Uri as Url,
 };
 use scheduler::Scheduler;
 use serde_json::{from_value, json, Value};
@@ -105,6 +107,28 @@ impl Server<'_> {
             .filter(|(_, at)| all || **at <= now)
             .map(|(u, _)| u.clone())
             .collect();
+        if ready.is_empty() {
+            return Ok(());
+        }
+        // The lexical facts include types from direct imports. Refresh
+        // subscribers after all dirty declarations have been indexed, even
+        // when only an unsaved imported method's return type changed.
+        let dependents: Vec<_> = self
+            .ws
+            .links
+            .iter()
+            .filter_map(|(uri, links)| {
+                let index = self.ws.index.get(uri)?;
+                let changed = links.iter().any(|(_, target)| ready.contains(target))
+                    || (index.standard_root.is_none()
+                        && self
+                            .ws
+                            .prelude
+                            .iter()
+                            .any(|target| target != uri && ready.contains(target)));
+                changed.then(|| uri.clone())
+            })
+            .collect();
         for uri in ready {
             self.dirty.remove(&uri);
             let imports = |ws: &Workspace| {
@@ -122,6 +146,17 @@ impl Server<'_> {
                 self.fast.insert(uri.clone(), diagnostics.clone());
                 self.publish(uri, Some(version), diagnostics)?;
             }
+        }
+        for uri in dependents {
+            if self.dirty.contains_key(&uri) {
+                continue;
+            }
+            let Some(version) = self.ws.open.get(&uri).map(|b| b.version) else {
+                continue;
+            };
+            let diagnostics = self.ws.relink(&uri);
+            self.fast.insert(uri.clone(), diagnostics.clone());
+            self.publish(uri, Some(version), diagnostics)?;
         }
         Ok(())
     }
@@ -203,6 +238,16 @@ impl Server<'_> {
 
     fn request(&self, r: Request) -> Response {
         let result = match r.method.as_str() {
+            "textDocument/formatting" => {
+                from_value::<DocumentFormattingParams>(r.params).map(|p| {
+                    json!(self
+                        .ws
+                        .open
+                        .get(&p.text_document.uri)
+                        .map(|b| format::edits(&b.text, &p.options))
+                        .unwrap_or_default())
+                })
+            }
             "textDocument/documentSymbol" => from_value::<DocumentSymbolParams>(r.params)
                 .map(|p| self.ws.symbols(&p.text_document.uri)),
             "textDocument/definition" | "textDocument/hover" | "textDocument/completion" => {
@@ -257,6 +302,18 @@ impl Server<'_> {
                     && d.code != Some(lsp_types::NumberOrString::String("LSP-TYPE".into()))
             });
             for d in self.ws.semantic.diagnostics.get(&uri).into_iter().flatten() {
+                // The compiler locates a property error at the dot. Keep
+                // the indexed identifier range and the declaration note.
+                if let Some(prior) = issues.iter_mut().find(|prior| {
+                    matches!(&prior.code, Some(lsp_types::NumberOrString::String(code))
+                        if code == "LSP-ACCESS" || code == "LSP-MUTABILITY")
+                        && (prior.range.start == d.range.end || prior.range == d.range)
+                        && d.message.split(" (declared at ").next() == Some(prior.message.as_str())
+                }) {
+                    prior.message.clone_from(&d.message);
+                    prior.code.clone_from(&d.code);
+                    continue;
+                }
                 // Coalesce the foreground literal diagnostic and the
                 // compiler's equivalent conversion error at the declaration.
                 if d.message.starts_with("Expected ")
@@ -399,7 +456,7 @@ fn run() -> Result<()> {
                 "positionEncoding":"utf-16",
                 "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},
                 "completionProvider":{"triggerCharacters":[".",":","#"]},
-                "hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true
+                "hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true,"documentFormattingProvider":true
             }
         }),
     )?;

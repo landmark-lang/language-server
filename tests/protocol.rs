@@ -250,3 +250,32 @@ fn checkout_namespaces_are_local_to_the_library() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn formatting_uses_client_indentation_and_utf16_ranges_without_sdk() {
+    let uri = "untitled:format";
+    let code = "fn f(){let s=\"🌊\";}";
+    let out = transcript(
+        None,
+        vec![
+            json!({"id":1,"method":"initialize","params":{"capabilities":{}}}),
+            json!({"method":"initialized","params":{}}),
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"lmk","version":1,"text":code}}}),
+            json!({"id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":2,"insertSpaces":true}}}),
+            json!({"id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":false}}}),
+            json!({"id":4,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+    );
+    let result = |id: i32| &out.iter().find(|m| m["id"] == id).unwrap()["result"];
+    assert_eq!(
+        result(1)["capabilities"]["documentFormattingProvider"],
+        true
+    );
+    assert_eq!(
+        result(2)[0]["range"]["end"]["character"],
+        code.encode_utf16().count()
+    );
+    assert_eq!(result(2)[0]["newText"], "fn f() {\n  let s = \"🌊\";\n}\n");
+    assert_eq!(result(3)[0]["newText"], "fn f() {\n\tlet s = \"🌊\";\n}\n");
+}
