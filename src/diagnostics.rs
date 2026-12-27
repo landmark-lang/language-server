@@ -61,64 +61,22 @@ pub fn convert(text: &Text, tokens: &[Token], d: FrontendDiagnostic) -> Diagnost
     diagnostic
 }
 
-/// Keep a matching table even for an unfinished function. When a different
-/// closer arrives, recover at the closest compatible opener and diagnose the
-/// skipped opener rather than marking the rest of the file as mismatched.
+/// Keep the partial index usable after mismatched delimiters and limit
+/// cascading editor diagnostics on a single edit.
 pub fn delimiters(
     text: &Text,
     tokens: &[Token],
     errors: &mut Vec<Diagnostic>,
 ) -> (Vec<Option<usize>>, usize) {
-    let mut pairs = vec![None; tokens.len()];
-    let mut stack: Vec<(usize, K)> = Vec::new();
-    // Track counts so a long sequence of unmatched closers cannot rescan
-    // the entire opener stack once per character.
-    let mut counts = std::collections::HashMap::<K, usize>::new();
-    let mut deepest = 0;
-    let report = |errors: &mut Vec<Diagnostic>, i: usize, msg: String| {
+    landmark_frontend::lexer::delimiter_pairs(tokens, |i, message| {
         if errors.len() < 40 {
             errors.push(issue(
                 text.range(start(&tokens[i]), end(&tokens[i])),
                 "LSP-DELIMITER",
-                msg,
+                message,
             ));
         }
-    };
-    for (i, t) in tokens.iter().enumerate() {
-        let close = match t.kind {
-            K::LBrace => K::RBrace,
-            K::LBracket => K::RBracket,
-            K::LParen => K::RParen,
-            K::RBrace | K::RBracket | K::RParen => {
-                if counts.get(&t.kind).copied().unwrap_or(0) != 0 {
-                    while stack.last().is_some_and(|(_, k)| *k != t.kind) {
-                        let (j, k) = stack.pop().unwrap();
-                        *counts.get_mut(&k).unwrap() -= 1;
-                        report(
-                            errors,
-                            j,
-                            format!("Unclosed '{}' before '{}'", tokens[j].value, t.value),
-                        );
-                    }
-                    let (j, _) = stack.pop().unwrap();
-                    *counts.get_mut(&t.kind).unwrap() -= 1;
-                    pairs[i] = Some(j);
-                    pairs[j] = Some(i);
-                } else {
-                    report(errors, i, format!("Unexpected '{}'", t.value));
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        stack.push((i, close));
-        *counts.entry(close).or_default() += 1;
-        deepest = deepest.max(stack.len());
-    }
-    for (i, _) in stack.into_iter().rev().take(8) {
-        report(errors, i, format!("Unclosed '{}'", tokens[i].value));
-    }
-    (pairs, deepest)
+    })
 }
 
 /// Use the compiler's declaration entry point. parse_namespace would read

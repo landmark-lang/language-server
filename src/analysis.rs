@@ -6,16 +6,9 @@ use crate::{
     text::Text,
 };
 use landmark_frontend::lexer::Lexer;
-pub use landmark_frontend::model::token::{Token, TokenKind as K};
+pub use landmark_frontend::model::token::{end, start, Token, TokenKind as K};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Range, SymbolKind as Kind};
 use std::ops::RangeInclusive;
-
-pub fn start(t: &Token) -> usize {
-    t.span.start as usize
-}
-pub fn end(t: &Token) -> usize {
-    t.span.end as usize + usize::from(t.kind != K::Eof)
-}
 
 #[derive(Debug)]
 pub struct Symbol {

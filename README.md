@@ -33,7 +33,7 @@ The SDK supplies the prelude. Installed dependencies keep their own versioned na
 6. The compiler's `emitter::check` shares declaration resolution, concrete specialization, conversions, visibility, lifetime rules and mandatory staging with builds. It records inferred types, selected declarations and available members, and resumes after failed statements. Independent declarations and concrete methods receive diagnostics even if unused. Generic bodies are checked at their concrete instantiations.
 7. `features.rs` uses compiler results for chained member suggestions, overloaded definitions and hover types. While a check is pending, queries wait up to 220 ms for typed results, then use the lexical index. A cancellation request removes its pending query. The outline is always available independently.
 8. `inference.rs` follows declared fields, methods, owner parameters and `Self` through partial chains. It checks writes and calls against the lexical binding and shares the compiler's access rules. It leaves ambiguous overloads for the compiler. Indexed results fill gaps during edits and in generic bodies without concrete uses.
-9. `format.rs` implements `textDocument/formatting` over the original UTF-8 slices. It follows the client's indentation options, preserves comments and line endings and re-lexes the result before offering a UTF-16 edit. A malformed delimiter or a changed token cancels the edit.
+9. `format.rs` passes the client's indentation settings to the compiler frontend's `formatter::format_source`, the same formatter used by `lmc fmt`. The frontend preserves comments and line endings and re-lexes the result before the server offers a UTF-16 edit. A malformed delimiter or a changed token cancels the edit.
 
 ## Boundaries and verification
 
