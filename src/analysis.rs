@@ -3,6 +3,7 @@
 //! ')' or an unfinished expression cannot hide a later named declaration.
 use crate::{
     diagnostics::{self, issue},
+    documentation::{Documentation, Signature},
     text::Text,
 };
 use landmark_frontend::lexer::Lexer;
@@ -17,6 +18,8 @@ pub struct Symbol {
     pub selection: Range,
     pub range: Range,
     pub detail: String,
+    pub docs: Documentation,
+    pub signature: Option<Signature>,
     /// Receiver type for a field or method. A local binding has a visibility
     /// interval instead. Global declarations are visible before their text.
     pub owner: Option<String>,
@@ -247,6 +250,8 @@ impl Analysis {
             let mut parameters = vec![];
             let mut visibility = local;
             let mut signature_end = None;
+            let mut signature = None;
+            let mut docs = None;
             let mut body = None;
             let kind = match t.kind {
                 K::Class | K::Base | K::Enum | K::Implement => {
@@ -303,6 +308,18 @@ impl Analysis {
                                 && self.kind(open + 2) == K::This);
                         writable = instance && self.kind(open + 1) == K::Mutable;
                         let close = pairs[open].filter(|&k| k <= stop).unwrap_or(stop);
+                        if next == K::Identifier {
+                            docs =
+                                Some(Documentation::before(&text.source, &self.tokens, pairs, i));
+                            signature = Some(Signature::new(
+                                &text.source,
+                                &self.tokens,
+                                i,
+                                open,
+                                close,
+                                stop,
+                            ));
+                        }
                         if self.kind(close + 1) == K::Colon {
                             ty = self.nominal(close + 2);
                         }
@@ -325,6 +342,11 @@ impl Analysis {
                             let nominal = self.nominal(p + 2);
                             self.symbols.push(Symbol {
                                 name: param.value.clone(),
+                                docs: docs
+                                    .as_ref()
+                                    .map(|doc| doc.for_parameter(&param.value))
+                                    .unwrap_or_default(),
+                                signature: None,
                                 kind: Kind::VARIABLE,
                                 selection,
                                 range: selection,
@@ -455,6 +477,9 @@ impl Analysis {
                 name,
                 kind,
                 detail,
+                docs: docs
+                    .unwrap_or_else(|| Documentation::before(&text.source, &self.tokens, pairs, i)),
+                signature,
                 ty,
                 owner: member,
                 instance,

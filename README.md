@@ -35,6 +35,14 @@ The SDK supplies the prelude. Installed dependencies keep their own versioned na
 8. `inference.rs` follows declared fields, methods, owner parameters and `Self` through partial chains. It checks writes and calls against the lexical binding and shares the compiler's access rules. It leaves ambiguous overloads for the compiler. Indexed results fill gaps during edits and in generic bodies without concrete uses.
 9. `format.rs` passes the client's indentation settings to the compiler frontend's `formatter::format_source`, the same formatter used by `lmc fmt`. The frontend preserves comments and line endings and re-lexes the result before the server offers a UTF-16 edit. A malformed delimiter or a changed token cancels the edit.
 
+10. `documentation.rs` reads leading `///` lines and `/** … */` blocks from the gaps between lexer tokens. The index retains Markdown, parameter names and signatures when it releases the tokens for closed dependencies. Hover, completion and signature help all use the same declaration locations. A blank source line, trailing comment or ordinary comment breaks the association.
+
+## Documentation and signature help
+
+Write Markdown before a declaration and its attributes. Use `@param name description` for each parameter and `@returns description` for a result. Fenced examples keep their text. Parameter descriptions also appear on local parameter hovers.
+
+The server advertises `textDocument/signatureHelp` on opening parentheses and commas. It skips completed nested calls, generic arguments, array literals and closure bodies while finding the argument under the cursor. The implicit `this` receiver is omitted. The compiler's selected overload takes precedence. Before a semantic result arrives the index can narrow overloads using arity and exact literal types. Signature help retains the other visible overloads.
+
 ## Boundaries and verification
 
 Incomplete input may have only lexical information until enough of the graph parses. The worker has a 30-second deadline. Failures leave editing functional and are reported to the client. Native ABI compatibility, C compilation, linking and runtime behavior still require a build. The VSIX contains the native server and client. All standard library sources come from the local Landmark installation.

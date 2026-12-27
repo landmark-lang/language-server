@@ -279,3 +279,119 @@ fn formatting_uses_client_indentation_and_utf16_ranges_without_sdk() {
     assert_eq!(result(2)[0]["newText"], "fn f() {\n  let s = \"🌊\";\n}\n");
     assert_eq!(result(3)[0]["newText"], "fn f() {\n\tlet s = \"🌊\";\n}\n");
 }
+
+#[test]
+fn documentation_across_imports_sdk_and_unsaved_overloads() {
+    let root = env::temp_dir().join(format!("landmark docs {}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    let path = root.join("src/helper.lmk");
+    fs::write(
+        &path,
+        "/// Original documentation.\nfn read(n:int):int{return n;}",
+    )
+    .unwrap();
+    let dep = Url::from_file_path(&path).unwrap();
+    let main = Url::from_file_path(root.join("src/main.lmk")).unwrap();
+    let source = "import \"self:helper\" as h;\nfn main(){\n h::read(2);\n Environment::setVariable(\"A\", \"B\");\n let template = \"{0}\";\n template.format(__local, [123]);\n}";
+    let edit = "/** String overload. */\nfn read(n:string):string{return n;}\n/// Updated integer overload.\nfn read(n:int):int{return n;}";
+    let open = |uri: &Url, text: &str| {
+        json!({"method":"textDocument/didOpen","params":{
+        "textDocument":{"uri":uri,"languageId":"lmk","version":1,"text":text}}})
+    };
+    let query = |id: i32, method: &str, line: u32, character: u32| {
+        json!({"id":id,
+        "method":format!("textDocument/{method}"),"params":{"textDocument":{"uri":main},"position":{"line":line,"character":character}}})
+    };
+    let out = transcript(
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent(),
+        vec![
+            json!({"id":1,"method":"initialize","params":{"rootUri":Url::from_directory_path(&root).unwrap(),"capabilities":{}}}),
+            json!({"method":"initialized","params":{}}),
+            open(&main, source),
+            query(2, "hover", 2, 5),
+            query(3, "completion", 2, 4),
+            query(4, "signatureHelp", 3, 31),
+            query(5, "hover", 3, 16),
+            query(6, "completion", 3, 14),
+            query(11, "hover", 5, 12),
+            query(12, "signatureHelp", 5, 26),
+            open(&dep, edit),
+            query(7, "hover", 2, 5),
+            query(8, "signatureHelp", 2, 9),
+            json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":dep}}}),
+            query(9, "hover", 2, 5),
+            json!({"id":10,"method":"shutdown","params":null}),
+            json!({"method":"exit"}),
+        ],
+    );
+    fs::remove_dir_all(root).unwrap();
+    let result = |id: i32| &out.iter().find(|r| r["id"] == id).unwrap()["result"];
+    assert_eq!(
+        result(1)["capabilities"]["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+    for id in [2, 9] {
+        assert_eq!(result(id)["contents"]["kind"], "markdown", "{}", result(id));
+        assert!(result(id)["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Original documentation."));
+    }
+    assert_eq!(
+        result(3)[0]["documentation"]["value"],
+        "Original documentation."
+    );
+    assert_eq!(result(4)["activeParameter"], 1, "{}", result(4));
+    assert!(
+        result(4)["signatures"][0]["parameters"][1]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("New value")
+    );
+    assert!(
+        result(5)["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("All tasks share"),
+        "{}",
+        result(5)
+    );
+    let item = result(6)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["label"] == "setVariable")
+        .unwrap();
+    assert!(item["documentation"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("All tasks share"));
+    assert!(
+        result(7)["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Updated integer"),
+        "{}",
+        result(7)
+    );
+    // A generic SDK method with an attribute must retain both the fenced
+    // example and the parameter help when indexed as a closed dependency.
+    assert!(result(11)["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("{1} scored {0}"));
+    assert_eq!(result(12)["activeParameter"], 1);
+    assert!(
+        result(12)["signatures"][0]["parameters"][1]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("mix types")
+    );
+    let sig = result(8);
+    assert_eq!(sig["signatures"].as_array().unwrap().len(), 2, "{sig}");
+    assert_eq!(
+        sig["signatures"][sig["activeSignature"].as_u64().unwrap() as usize]["documentation"]
+            ["value"],
+        "Updated integer overload."
+    );
+}

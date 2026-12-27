@@ -3,7 +3,8 @@
 //! share this ordering. Do not fall back to a different class's members.
 use crate::uri::FileUri;
 use crate::{
-    analysis::{end, start, Symbol, K},
+    analysis::{end, start, Analysis, Symbol, K},
+    documentation::{hover, markup},
     workspace::Workspace,
 };
 use lsp_types::{CompletionItemKind as Item, Position, Range, SymbolKind as Kind, Uri as Url};
@@ -69,7 +70,184 @@ struct Candidate<'a> {
     symbol: &'a Symbol,
 }
 
+/// Find the innermost unfinished argument list. Paired nested expressions
+/// count as one argument even when they contain commas or closures.
+fn call_site(index: &Analysis, mut cursor: usize) -> Option<(usize, usize)> {
+    let tokens = &index.tokens;
+    let mut active = 0;
+    while cursor > 0 {
+        cursor -= 1;
+        match tokens[cursor].kind {
+            K::RParen | K::RBracket | K::RBrace => cursor = index.pairs[cursor]?,
+            K::Comma => active += 1,
+            K::LBrace | K::Semicolon => return None,
+            K::LBracket => active = 0,
+            K::LParen => {
+                let mut name = cursor.checked_sub(1)?;
+                if tokens[name].kind == K::RBracket {
+                    name = index.pairs[name]?.checked_sub(1)?;
+                }
+                if tokens[name].kind == K::Identifier {
+                    if name > 0 && tokens[name - 1].kind == K::Function {
+                        return None;
+                    }
+                    return Some((name, active));
+                }
+                active = 0;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A query can arrive before the compiler has selected a call (or in the
+/// middle of an edit). Prefer an unambiguous arity and exact literal types
+/// in that case. Do not infer conversions or inspect nested expressions.
+fn likely_overload<'a>(
+    index: &Analysis,
+    at: usize,
+    candidates: &[Candidate<'a>],
+) -> Option<&'a Symbol> {
+    let ts = &index.tokens;
+    let matching = || {
+        candidates
+            .iter()
+            .map(|c| c.symbol)
+            .filter(|s| s.name == ts[at].value)
+    };
+    if matching().take(2).count() < 2 || matching().any(|s| s.local.is_some()) {
+        return None;
+    }
+    let mut open = at + 1;
+    if ts.get(open)?.kind == K::LBracket {
+        open = index.pairs[open]? + 1;
+    }
+    if ts.get(open)?.kind != K::LParen {
+        return None;
+    }
+    let end = index.pairs[open].unwrap_or(ts.len() - 1);
+    let mut pos = open + 1;
+    let mut start = pos;
+    let mut args = Vec::new();
+    while pos <= end {
+        if pos == end || ts[pos].kind == K::Comma {
+            if pos != start || pos != end {
+                let ty = if pos == start + 1 {
+                    match ts[start].kind {
+                        K::LiteralString => Some("string"),
+                        K::LiteralBoolean => Some("boolean"),
+                        K::LiteralInt => Some("int"),
+                        K::LiteralFloat => Some("float64"),
+                        K::LiteralContext => Some("Context"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                args.push(ty);
+            }
+            start = pos + 1;
+        } else if matches!(ts[pos].kind, K::LBracket | K::LParen | K::LBrace) {
+            pos = index.pairs[pos]?;
+        } else if ts[pos].kind == K::Semicolon {
+            break;
+        }
+        pos += 1;
+    }
+    let mut best = None;
+    let mut score = None;
+    for symbol in matching() {
+        let params = &symbol.signature.as_ref()?.arguments;
+        if params.len() < args.len() || (index.pairs[open].is_some() && params.len() != args.len())
+        {
+            continue;
+        }
+        let exact = params
+            .iter()
+            .zip(&args)
+            .filter(|((_, label), actual)| {
+                actual.is_some_and(|t| label.split_once(':').is_some_and(|(_, v)| v.trim() == t))
+            })
+            .count();
+        if score.is_none_or(|previous| exact > previous) {
+            best = Some(symbol);
+            score = Some(exact);
+        } else if score == Some(exact) && !best.is_some_and(|s| std::ptr::eq(s, symbol)) {
+            best = None;
+        }
+    }
+    best
+}
+
+fn completion_item(name: &str, kind: Item, detail: &str, sym: Option<&Symbol>) -> Value {
+    let mut item = json!({"label":name,"kind":kind,"detail":detail});
+    if let Some(symbol) = sym.filter(|s| !s.docs.markdown.is_empty()) {
+        item["documentation"] = markup(&symbol.docs.markdown);
+    }
+    item
+}
+
+/// Prefer the compiler's actual target. While typing, retain all visible
+/// overloads and select the first that accepts the current argument.
+fn signatures(
+    candidates: Vec<Candidate<'_>>,
+    name: &str,
+    active: usize,
+    bound: Option<&Symbol>,
+) -> Value {
+    let mut signatures = Vec::new();
+    let mut selected = None;
+    let mut fallback = None;
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates {
+        let s = candidate.symbol;
+        if s.name != name || !seen.insert(std::ptr::from_ref(s)) {
+            continue;
+        }
+        let Some(signature) = &s.signature else {
+            if s.local.is_some() {
+                return Value::Null;
+            }
+            continue;
+        };
+        let mut parameters = Vec::new();
+        for (name, label) in &signature.arguments {
+            let mut param = json!({"label":label});
+            if let Some(doc) = s.docs.parameter(name) {
+                param["documentation"] = markup(doc);
+            }
+            parameters.push(param);
+        }
+        if bound.is_some_and(|b| std::ptr::eq(b, s)) {
+            selected = Some(signatures.len());
+        }
+        if active < parameters.len() && fallback.is_none() {
+            fallback = Some(signatures.len());
+        }
+        let mut info = json!({"label":signature.label,"parameters":parameters});
+        if !s.docs.markdown.is_empty() {
+            info["documentation"] = markup(&s.docs.markdown);
+        }
+        signatures.push(info);
+    }
+    if signatures.is_empty() {
+        return Value::Null;
+    }
+    let selected = selected.or(fallback).unwrap_or(0);
+    let count = signatures[selected]["parameters"].as_array().unwrap().len();
+    json!({"signatures":signatures,"activeSignature":selected,"activeParameter":active.min(count.saturating_sub(1))})
+}
+
 impl Workspace {
+    fn declaration(&self, location: &lsp_types::Location) -> Option<&Symbol> {
+        self.index
+            .get(&location.uri)?
+            .symbols
+            .iter()
+            .find(|s| s.selection == location.range)
+    }
+
     fn visible<'a>(
         &'a self,
         uri: &'a Url,
@@ -185,6 +363,19 @@ impl Workspace {
         {
             at -= 1;
         }
+        let argument = if method == "textDocument/signatureHelp" {
+            let from = after.checked_sub(1).map_or(0, |i| end(&ts[i]));
+            if buffer.text.source.get(from..offset).is_some_and(in_comment) {
+                return Value::Null;
+            }
+            let Some((name, active)) = call_site(index, after) else {
+                return Value::Null;
+            };
+            at = name;
+            Some(active)
+        } else {
+            None
+        };
         let token = ts
             .get(at)
             .filter(|t| start(t) <= offset && t.kind != K::Eof);
@@ -268,6 +459,7 @@ impl Workspace {
                 };
             }
         }
+        let target = fact.and_then(|f| f.targets.first());
         if let Some(members) = fact
             .and_then(|f| f.members.as_ref())
             .filter(|_| separator.is_some())
@@ -276,19 +468,29 @@ impl Workspace {
                 return Value::Array(
                     members
                         .iter()
-                        .map(|m| json!({"label":m.name,"kind":m.kind,"detail":m.detail}))
+                        .map(|m| {
+                            completion_item(
+                                &m.name,
+                                m.kind,
+                                &m.detail,
+                                self.declaration(&m.location),
+                            )
+                        })
                         .collect(),
                 );
             }
             if let Some(m) = members
                 .iter()
-                .find(|m| word.is_some_and(|w| w.value == m.name))
+                .filter(|m| word.is_some_and(|w| w.value == m.name))
+                .min_by_key(|m| Some(&m.location) != target)
+                .filter(|_| argument.is_none())
             {
                 if definition {
                     return json!(m.location);
                 }
                 if !completion {
-                    return json!({"contents":{"language":"lmk","value":m.detail},"range":buffer.text.range(start(&ts[at]),end(&ts[at]))});
+                    let docs = self.declaration(&m.location).map(|s| &s.docs);
+                    return json!({"contents":hover(&m.detail,docs),"range":buffer.text.range(start(&ts[at]),end(&ts[at]))});
                 }
             }
         }
@@ -350,13 +552,30 @@ impl Workspace {
             let instance = separator.is_some_and(|sep| sep.kind == K::DotClass);
             visible.retain(|c| c.symbol.instance == instance);
         }
+        let likely = if !completion && target.is_none() {
+            likely_overload(index, at, &visible)
+        } else {
+            None
+        };
+        if let Some(active) = argument {
+            let bound = target.and_then(|t| self.declaration(t)).or(likely);
+            if let Some(location) = target {
+                if let Some(symbol) = bound {
+                    visible.push(Candidate {
+                        uri: &location.uri,
+                        symbol,
+                    });
+                }
+            }
+            return signatures(visible, &ts[at].value, active, bound);
+        }
         if completion {
             let mut items = BTreeMap::new();
             for candidate in visible {
                 let s = candidate.symbol;
-                items.entry(s.name.as_str()).or_insert_with(
-                    || json!({"label":s.name,"detail":s.detail,"kind":item_kind(s.kind)}),
-                );
+                items.entry(s.name.as_str()).or_insert_with(|| {
+                    completion_item(&s.name, item_kind(s.kind), &s.detail, Some(s))
+                });
             }
             if separator.is_none() {
                 for name in KEYWORDS.split_whitespace() {
@@ -376,18 +595,22 @@ impl Workspace {
         }
         let word = word.unwrap();
         let range = buffer.text.range(start(word), end(word));
-        let bound = fact.and_then(|f| f.targets.first()).and_then(|target| {
-            let index = self.index.get(&target.uri)?;
-            index
-                .symbols
-                .iter()
-                .find(|s| s.selection == target.range)
-                .map(|symbol| Candidate {
-                    uri: &target.uri,
-                    symbol,
-                })
+        let bound = target.and_then(|location| {
+            self.declaration(location).map(|symbol| Candidate {
+                uri: &location.uri,
+                symbol,
+            })
         });
-        let candidate = bound.or_else(|| visible.into_iter().find(|c| c.symbol.name == word.value));
+        let own = index
+            .symbols
+            .iter()
+            .find(|s| s.selection == range)
+            .map(|symbol| Candidate { uri, symbol });
+        let candidate = own.or(bound).or_else(|| {
+            visible.into_iter().find(|c| {
+                c.symbol.name == word.value && likely.is_none_or(|s| std::ptr::eq(c.symbol, s))
+            })
+        });
         let ty = fact
             .filter(|f| !f.types.is_empty())
             .map(|f| f.types.join(" | "));
@@ -404,7 +627,7 @@ impl Workspace {
                 }
                 _ => c.symbol.detail.clone(),
             };
-            return json!({"contents":{"language":"lmk","value":detail},"range":range});
+            return json!({"contents":hover(&detail,Some(&c.symbol.docs)),"range":range});
         }
         if !definition {
             if let Some(t) = ty {

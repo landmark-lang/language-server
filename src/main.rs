@@ -7,6 +7,7 @@
 mod analysis;
 mod check;
 mod diagnostics;
+mod documentation;
 mod features;
 mod format;
 mod inference;
@@ -250,10 +251,11 @@ impl Server<'_> {
             }
             "textDocument/documentSymbol" => from_value::<DocumentSymbolParams>(r.params)
                 .map(|p| self.ws.symbols(&p.text_document.uri)),
-            "textDocument/definition" | "textDocument/hover" | "textDocument/completion" => {
-                from_value::<TextDocumentPositionParams>(r.params)
-                    .map(|p| self.ws.query(&r.method, &p.text_document.uri, p.position))
-            }
+            "textDocument/definition"
+            | "textDocument/hover"
+            | "textDocument/completion"
+            | "textDocument/signatureHelp" => from_value::<TextDocumentPositionParams>(r.params)
+                .map(|p| self.ws.query(&r.method, &p.text_document.uri, p.position)),
             _ => return Response::new_err(r.id, ErrorCode::MethodNotFound as i32, r.method),
         };
         match result {
@@ -404,6 +406,7 @@ impl Server<'_> {
                                 "textDocument/hover"
                                     | "textDocument/definition"
                                     | "textDocument/completion"
+                                    | "textDocument/signatureHelp"
                             )
                         {
                             self.queries
@@ -456,6 +459,7 @@ fn run() -> Result<()> {
                 "positionEncoding":"utf-16",
                 "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},
                 "completionProvider":{"triggerCharacters":[".",":","#"]},
+                "signatureHelpProvider":{"triggerCharacters":["(",","]},
                 "hoverProvider":true,"definitionProvider":true,"documentSymbolProvider":true,"documentFormattingProvider":true
             }
         }),

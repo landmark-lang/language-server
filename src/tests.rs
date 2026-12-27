@@ -85,6 +85,25 @@ fn valid_sdk_examples_and_fixtures_have_clean_diagnostics() {
                     d.message
                 ));
             }
+            // Check the documentation the editor actually receives. A comment
+            // separated from a declaration or lost behind attributes also fails.
+            let index = &ws.index[&uri];
+            if index.standard_root.is_some() {
+                use landmark_frontend::ast::{SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL};
+                for symbol in &index.symbols {
+                    if symbol.local.is_none()
+                        && symbol.scope & (SCOPE_EXCLUSIVE | SCOPE_INTERNAL | SCOPE_CLASSIFIED) == 0
+                        && symbol.docs.markdown.trim().is_empty()
+                    {
+                        issues.push(format!(
+                            "{}:{} missing API documentation for {}",
+                            path.display(),
+                            symbol.selection.start.line + 1,
+                            symbol.name
+                        ));
+                    }
+                }
+            }
             ws.close(&uri);
         }
     }
@@ -254,6 +273,9 @@ fn generic_library_method_cannot_reach_exclusive_string_helper() {
         s.equalRange(0, 1, s);
         s = "changed";"#,
     );
+    // The injected call needs the string module even when List itself
+    // uses only arrays. Keep that dependency local to this test buffer.
+    let source = format!("import \"std:lmk/string\";\n{source}");
     ws.open.insert(
         uri.clone(),
         Buffer {
@@ -271,4 +293,97 @@ fn generic_library_method_cannot_reach_exclusive_string_helper() {
     assert!(issues
         .iter()
         .any(|d| d.message.contains("mutable location")));
+}
+
+#[test]
+fn documentation_is_adjacent_and_survives_partial_declarations() {
+    let source = r#"/// A **documented** type.
+final class Holder {
+    /** The current value. */
+    public value: int;
+    // private implementation comment
+    public ignored: int;
+    /// A method.
+    ///
+    /// ```lmk
+    /// @param example unchanged
+    /// ```
+    /// @param transform Update the value.
+    /// @returns The result.
+    #operator("+")
+    public fn update(this, transform: fn(int, int) => int): int { return 0; }
+}
+/// Detached.
+
+fn missing() {}
+fn before() {} /// trailing comment
+fn after() {}
+/* /** nested doc marker */ */
+fn ordinary() {}
+/**
+ * A 🌊 across
+ * multiple lines.
+ */
+fn partial(n: int"#;
+    let index = Analysis::new(&Text::new(source.replace('\n', "\r\n")), "editor");
+    let symbol = |name: &str| index.symbols.iter().find(|s| s.name == name).unwrap();
+    assert_eq!(symbol("Holder").docs.markdown, "A **documented** type.");
+    assert_eq!(symbol("value").docs.markdown, "The current value.");
+    for name in ["ignored", "missing", "after", "ordinary"] {
+        assert!(symbol(name).docs.markdown.is_empty(), "{name}");
+    }
+    let method = symbol("update");
+    assert_eq!(
+        method.docs.parameter("transform"),
+        Some("Update the value.")
+    );
+    assert!(method.docs.parameter("example").is_none());
+    assert!(method.docs.markdown.contains("@param example unchanged"));
+    assert_eq!(method.signature.as_ref().unwrap().arguments.len(), 1);
+    assert_eq!(
+        symbol("partial").docs.markdown,
+        "A 🌊 across\nmultiple lines."
+    );
+}
+
+#[test]
+fn signature_help_counts_only_arguments_of_the_current_call() {
+    let mut ws = Workspace::default();
+    let uri: Url = "untitled:docs".parse().unwrap();
+    let source = r#"class Widget {
+    /// Paint the widget.
+    /// @param name The display name.
+    public fn paint(this, points: Array[int], name: string) {}
+}
+fn main() { let w: Widget; w.paint([1, 2], "🌊,")"#;
+    ws.open.insert(
+        uri.clone(),
+        Buffer {
+            text: Text::new(source.into()),
+            version: 1,
+        },
+    );
+    ws.analyze(&uri).unwrap();
+    let query = |at: usize| {
+        ws.query(
+            "textDocument/signatureHelp",
+            &uri,
+            ws.open[&uri].text.position(at),
+        )
+    };
+    let help = query(source.len() - 1);
+    assert_eq!(help["activeParameter"], 1, "{help}");
+    assert_eq!(
+        help["signatures"][0]["label"],
+        "fn paint(points: Array[int], name: string)"
+    );
+    assert_eq!(
+        help["signatures"][0]["parameters"][1]["documentation"]["value"],
+        "The display name."
+    );
+    assert!(query(source.len()).is_null());
+    assert_eq!(
+        query(source.find("[1, 2]").unwrap() + 4)["activeParameter"],
+        0
+    );
 }
