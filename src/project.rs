@@ -40,7 +40,18 @@ pub fn namespace(package: &str, relative: &Path) -> String {
     format!("{package}::{}", uri_to_namespace_id(&module).to_lowercase())
 }
 
-pub fn source_root<'a>(path: &'a Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
+/// A test suite shares its package's src tree, dependency graph and
+/// prelude. Opening only a subfolder must preserve those same settings.
+pub fn source_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in path.parent()?.ancestors() {
+        if root.join("config.json").is_file() {
+            let src = root.join("src");
+            if path.starts_with(&src) || path.starts_with(root.join("tests")) {
+                return Some(src);
+            }
+            break;
+        }
+    }
     let workspace = roots
         .iter()
         .filter(|r| path.starts_with(r))
@@ -51,6 +62,7 @@ pub fn source_root<'a>(path: &'a Path, roots: &'a [PathBuf]) -> Option<&'a Path>
         })
         .or_else(|| workspace.map(PathBuf::as_path))
         .or_else(|| path.parent())
+        .map(Path::to_owned)
 }
 
 pub fn manifest(src: &Path) -> Result<PackageManifest, String> {

@@ -318,3 +318,105 @@ class Outer {
         );
     }
 }
+
+/// The editor enforces lexical unsafe boundaries without running C tools,
+/// even while the declared header is absent or still being written.
+#[test]
+fn foreign_imports_are_checked_without_native_execution() {
+    let prefix = r#"#header("not-installed.h") unsafe foreign fn load(n:int):int;"#;
+    let valid = single(&format!("{prefix} fn main(){{unsafe{{load(2);}}}}"));
+    assert!(valid["diagnostics"].is_null(), "{valid}");
+    let invalid = single(&format!("{prefix} fn main(){{load(2);}}"));
+    assert!(
+        invalid["diagnostics"]
+            .to_string()
+            .contains("requires an unsafe"),
+        "{invalid}"
+    );
+}
+
+/// Exercise distinct compiler conversion sites in a single edit, including
+/// two globals. One invalid initializer must not suppress later function bodies.
+#[test]
+fn type_errors_survive_other_errors_and_valid_record_literals() {
+    let source = r#"class Item { public n: int; }
+let wrong: int = "bad";
+let another: string = false;
+fn text(): string { return 1; }
+fn number(n: int) {}
+fn main() {
+    let mut item: Item;
+    let other = Item { n: item.n };
+    let flag = true;
+    let n: int = flag;
+    item.n = text();
+    number(flag);
+    let unknown: Missing;
+}"#;
+    let report = single(source);
+    let issues = report["diagnostics"].as_array().unwrap();
+    for (line, expected) in [
+        (1, "Expected int, got string"),
+        (2, "Expected string, got boolean"),
+        (3, "Expected string, got int"),
+        (9, "Expected int, got boolean"),
+        (10, "Expected int, got string"),
+        (11, "No compatible function"),
+        (12, "Unknown type Missing"),
+    ] {
+        assert!(
+            issues.iter().any(|d| d["range"]["start"]["line"] == line
+                && d["message"].as_str().unwrap().contains(expected)),
+            "{expected}: {issues:?}"
+        );
+    }
+    assert_eq!(issues.len(), 7, "{issues:?}");
+}
+
+/// The compiler test harness runs in memory and shares the application's
+/// package roots. A test file is independently checked even when unopened.
+#[test]
+fn package_suites_check_their_signatures_and_unsaved_dependencies() {
+    let root = std::env::temp_dir().join(format!("Landmark tests {}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests/nested")).unwrap();
+    fs::write(
+        root.join("config.json"),
+        r#"{"name":"demo","type":"library"}"#,
+    )
+    .unwrap();
+    let lib = root.join("src/lib.lmk");
+    let test = root.join("tests/nested/example.lmk");
+    let bad = root.join("src/input_test.lmk");
+    fs::write(&lib, "fn answer(): int {return 42;}").unwrap();
+    fs::write(
+        &test,
+        "import \"self:lib\"; #test fn checkValue(){let x:int=answer();}",
+    )
+    .unwrap();
+    fs::write(&bad, "#test fn invalid(n:int){}").unwrap();
+    let run =
+        |files: &[(&Path, &str)]| check(std::slice::from_ref(&root), &sdk().join("lib"), files);
+    let first = run(&[]);
+    assert!(
+        first["diagnostics"][uri(&bad)]
+            .to_string()
+            .contains("#test requires"),
+        "{first}"
+    );
+    assert!(first["diagnostics"][uri(&test)].is_null(), "{first}");
+    let valid = "#test fn valid(){}";
+    let draft = run(&[
+        (&bad, valid),
+        (&lib, "fn answer(): string {return \"text\";}"),
+    ]);
+    assert!(
+        draft["diagnostics"][uri(&test)]
+            .to_string()
+            .contains("Expected int, got string"),
+        "{draft}"
+    );
+    assert_eq!(run(&[(&bad, valid)])["diagnostics"], json!({}));
+    assert!(!root.join("build").exists() && !root.join("dist").exists());
+    fs::remove_dir_all(root).unwrap();
+}

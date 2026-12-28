@@ -2,6 +2,8 @@
 
 This standalone Rust project implements LSP over stdio. The VS Code extension launches the native server bundled for the extension host. The server links the sibling compiler's frontend library. Its editor index stays available during a semantic check and when the source cannot be parsed.
 
+The index selects the hosted or core prelude per package. Unsafe functions retain their qualifiers in completion, hover and signature help. Semantic checks diagnose calls outside an unsafe scope without compiling or loading C code. The native build validates the header and links the providers.
+
 ## Build and test
 
 Keep `compiler`, `std`, `lib`, `language-server` and `vscode-extension` alongside each other. From this directory, use a current stable Rust toolchain.

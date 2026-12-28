@@ -57,7 +57,7 @@ fn workspace(params: &Value) -> Workspace {
     let sdk = home
         .as_ref()
         .map(|p| p.join("std"))
-        .filter(|p| p.join("std.lmk").is_file());
+        .filter(|p| p.join("std.lmk").is_file() || p.join("core.lmk").is_file());
     let mut ws = Workspace::new(roots, sdk);
     ws.lib = params["initializationOptions"]["packageLibrary"]
         .as_str()
@@ -124,7 +124,7 @@ impl Server<'_> {
                     || (index.standard_root.is_none()
                         && self
                             .ws
-                            .prelude
+                            .prelude_for(uri)
                             .iter()
                             .any(|target| target != uri && ready.contains(target)));
                 changed.then(|| uri.clone())
@@ -227,6 +227,16 @@ impl Server<'_> {
             "workspace/didChangeWatchedFiles" => {
                 for change in from_value::<DidChangeWatchedFilesParams>(n.params)?.changes {
                     self.ws.invalidate(&change.uri);
+                    if change
+                        .uri
+                        .to_file_path()
+                        .is_ok_and(|path| path.ends_with("config.json"))
+                    {
+                        // A prelude switch also affects files without imports.
+                        for key in self.ws.open.keys() {
+                            self.dirty.insert(key.clone(), Instant::now());
+                        }
+                    }
                 }
                 self.refresh_links()?;
             }
@@ -314,18 +324,27 @@ impl Server<'_> {
                 }) {
                     prior.message.clone_from(&d.message);
                     prior.code.clone_from(&d.code);
+                    prior.related_information.clone_from(&d.related_information);
                     continue;
                 }
-                // Coalesce the foreground literal diagnostic and the
-                // compiler's equivalent conversion error at the declaration.
-                if d.message.starts_with("Expected ")
-                    && issues.iter().any(|prior| {
-                        prior.code == Some(lsp_types::NumberOrString::String("LSP-TYPE".into()))
-                            && prior.range.start.line == d.range.start.line
+                // Coalesce only the same assignment. Two unrelated errors
+                // can have identical text on one line, or a single initializer
+                // can span several lines. Preserve the precise RHS highlight.
+                if d.message.starts_with("Expected ") {
+                    if let Some(prior) = issues.iter_mut().find(|prior| {
+                        matches!(&prior.code, Some(lsp_types::NumberOrString::String(code)) if code == "LSP-TYPE")
                             && prior.message.replace(", found ", ", got ") == d.message
-                    })
-                {
-                    continue;
+                            && self.ws.open.get(&uri).is_some_and(|buffer| {
+                                let text = &buffer.text;
+                                let Some(from) = text.offset(d.range.start) else { return false };
+                                let Some(to) = text.offset(prior.range.start) else { return false };
+                                text.source.get(from..to).is_some_and(|s| !s.contains(';'))
+                            })
+                    }) {
+                        prior.message.clone_from(&d.message);
+                        prior.related_information.clone_from(&d.related_information);
+                        continue;
+                    }
                 }
                 let duplicate_syntax = matches!(&d.code,Some(lsp_types::NumberOrString::String(code))
                     if code.starts_with("PARSE") || code.starts_with("LEX"));
@@ -469,7 +488,7 @@ fn run() -> Result<()> {
         connection.sender.send(Message::Notification(Notification::new(
             "window/showMessage".into(), json!({
                 "type":2,
-                "message":"Landmark could not find LMK_HOME/std/std.lmk. Set LMK_HOME to the absolute Landmark installation directory and restart your editor. Local syntax and navigation remain available."
+                "message":"Landmark could not locate the standard library. Set landmark.home in VS Code or export LMK_HOME pointing to the installation directory, then run Landmark: Restart Language Server. Compiler checks need the SDK. Local syntax and navigation remain available."
             }),
         )))?;
     }

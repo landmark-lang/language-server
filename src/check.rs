@@ -139,6 +139,33 @@ impl Source {
             return text.clone();
         }
         let tokens = Lexer::new(text, "").tokenize();
+        let (edits, braces) = Self::repairs(&tokens);
+        if edits.is_empty() && braces == 0 {
+            let _ = self.tokens.set(tokens);
+            return text.clone();
+        }
+        let mut input = String::new();
+        let mut from = 0;
+        let mut added = 0;
+        for (at, value) in edits {
+            input.push_str(&text[from..at]);
+            added += value.len();
+            self.insertions.push((input.len(), added));
+            input.push_str(value);
+            from = at;
+        }
+        input.push_str(&text[from..]);
+        if braces > 0 {
+            self.insertions.push((input.len(), added + braces + 1));
+            input.push('\n');
+            input.extend(std::iter::repeat_n('}', braces));
+        }
+        let _ = self.tokens.set(Lexer::new(&input, "").tokenize());
+        input
+    }
+
+    /// Suggest minimal edits after the real parser has rejected a document.
+    fn repairs(tokens: &[Token]) -> (Vec<(usize, &'static str)>, usize) {
         let mut edits = Vec::new();
         let mut braces = 0usize;
         for (i, pair) in tokens.windows(2).enumerate() {
@@ -166,28 +193,7 @@ impl Source {
                 _ => {}
             }
         }
-        if edits.is_empty() && braces == 0 {
-            let _ = self.tokens.set(tokens);
-            return text.clone();
-        }
-        let mut input = String::new();
-        let mut from = 0;
-        let mut added = 0;
-        for (at, value) in edits {
-            input.push_str(&text[from..at]);
-            added += value.len();
-            self.insertions.push((input.len(), added));
-            input.push_str(value);
-            from = at;
-        }
-        input.push_str(&text[from..]);
-        if braces > 0 {
-            self.insertions.push((input.len(), added + braces + 1));
-            input.push('\n');
-            input.extend(std::iter::repeat_n('}', braces));
-        }
-        let _ = self.tokens.set(Lexer::new(&input, "").tokenize());
-        input
+        (edits, braces)
     }
 }
 
@@ -255,7 +261,9 @@ impl Job {
                     continue;
                 };
                 if kind.is_dir() {
-                    let source = in_source || (name == "src" && (top || package));
+                    let source = in_source
+                        || (name == "src" && (top || package))
+                        || (package && name == "tests");
                     if source || !package {
                         pending.push((item.path(), source, false));
                     }
@@ -288,7 +296,7 @@ impl Job {
                     let mut result = Report::default();
                     let mut visited = vec![];
                     let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.check_root(path, &mut result, &mut visited)
+                        job.check_root(path, &mut result, &mut visited, None)
                     }));
                     let error = match check {
                         Err(_) => Some("Compiler failed while checking this snapshot".to_owned()),
@@ -317,29 +325,43 @@ impl Job {
         entry: &Path,
         report: &mut Report,
         visited: &mut Vec<PathBuf>,
+        recover: Option<BTreeSet<PathBuf>>,
     ) -> Result<(), String> {
-        visited.push(entry.to_owned());
+        if recover.is_none() {
+            visited.push(entry.to_owned());
+        }
         // The SDK used by this graph follows the entry, never another open
         // document. Relative imports and std: imports must share an identity.
         let standard = project::standard_root(entry, Some(&self.sdk));
-        let (src, package, manifest) = if let Some(root) = standard {
+        let source;
+        let (src, package, mut manifest) = if let Some(root) = standard {
             let manifest = landmark_frontend::config::PackageManifest {
                 name: "std".into(),
                 ..Default::default()
             };
             (root, root, manifest)
         } else {
-            let src = project::source_root(entry, &self.roots).ok_or("Missing source root")?;
+            source = project::source_root(entry, &self.roots).ok_or("Missing source root")?;
+            let src = source.as_path();
             let package = src.parent().filter(|_| src.ends_with("src")).unwrap_or(src);
             let manifest = project::manifest(src)?;
-            if package.join("lmk.lock").is_file() {
-                packages::verify(package, &self.lib, &manifest)?;
-            }
+            packages::verify(package, &self.lib, &manifest)?;
             (src, package, manifest)
         };
-        let app = manifest.r#type == "app" && entry == src.join("main.lmk");
-        let namespace =
-            project::namespace(&manifest.name, entry.strip_prefix(src).unwrap_or(entry));
+        // Test roots use the compiler's generated main and package namespace.
+        // Keep arbitrary standalone files as modules without requiring main.
+        let testing = standard.is_none()
+            && package.join("config.json").is_file()
+            && landmark_frontend::build::is_test_source(package, entry);
+        if testing {
+            manifest.r#type = "app".into();
+        }
+        let app = testing || (manifest.r#type == "app" && entry == src.join("main.lmk"));
+        let namespace = if testing {
+            format!("{}::main", manifest.name)
+        } else {
+            project::namespace(&manifest.name, entry.strip_prefix(src).unwrap_or(entry))
+        };
         let sdk = standard.unwrap_or(&self.sdk).to_owned();
         let paths = CompilerPaths {
             std: portable(&sdk),
@@ -352,16 +374,19 @@ impl Job {
         let sources = Arc::new(Mutex::new(BTreeMap::new()));
         let loaded = sources.clone();
         let allowed = src.to_path_buf();
+        let suite = testing.then(|| entry.to_path_buf());
         let graph_sdk = sdk.clone();
+        let original = recover.is_none();
         parser.use_sources(move |file| {
             let path = PathBuf::from(file);
             let open = job.buffers.get(&path);
             let raw = if let Some((_, text)) = open {
                 text.clone()
             } else {
-                if ![&allowed, &graph_sdk, &job.lib]
-                    .iter()
-                    .any(|root| project::inside(&path, root))
+                if suite.as_ref() != Some(&path)
+                    && ![&allowed, &graph_sdk, &job.lib]
+                        .iter()
+                        .any(|root| project::inside(&path, root))
                 {
                     return Err(format!("Cannot resolve source {file}"));
                 }
@@ -373,7 +398,7 @@ impl Job {
                 tokens: OnceCell::new(),
                 insertions: vec![],
             };
-            let input = source.input(open.is_some());
+            let input = source.input(recover.as_ref().is_some_and(|paths| paths.contains(&path)));
             loaded.lock().unwrap().insert(path, source);
             Ok(input)
         });
@@ -381,8 +406,43 @@ impl Job {
         let root = parser
             .parse_file(&mut arena, &portable(entry), true, &namespace)
             .map_err(|e| e.diagnostic.message)?;
+        // Inject the harness before locking the source cache. The harness
+        // imports std:test and can cause another source-provider callback.
+        let suite_error = if testing && !parser.diagnostics.iter().any(|d| d.is_error()) {
+            parser.test_harness(&mut arena, root).err()
+        } else {
+            None
+        };
         let sources = sources.lock().unwrap();
         report.inputs.extend(sources.keys().cloned());
+        // Always parse the original buffers first. A closing brace after
+        // a.b may finish a valid object literal. Inserting a semicolon
+        // speculatively used to disable checking for the entire package.
+        if original {
+            let mut broken = BTreeSet::new();
+            for error in parser
+                .diagnostics
+                .iter()
+                .filter(|d| d.is_error() && d.code.starts_with("PARSE"))
+            {
+                if let Some(span) = &error.primary_span {
+                    if self.buffers.contains_key(&span.source_path) {
+                        broken.insert(span.source_path.clone());
+                    }
+                }
+            }
+            broken.retain(|path| {
+                sources.get(path).is_some_and(|source| {
+                    let (edits, braces) = Source::repairs(source.tokens());
+                    !edits.is_empty() || braces > 0
+                })
+            });
+            if !broken.is_empty() {
+                drop(sources);
+                drop(arena);
+                return self.check_root(entry, report, visited, Some(broken));
+            }
+        }
         let mut invalid = false;
         for d in parser.diagnostics {
             if !d.is_error() {
@@ -394,9 +454,18 @@ impl Job {
                 .as_ref()
                 .and_then(|s| sources.get(&s.source_path))
             {
-                if source.insertions.is_empty() {
-                    report.push(&source.uri, convert(&source.text, source.tokens(), d));
+                // A completion placeholder must not hide unrelated syntax
+                // errors elsewhere in the same unsaved document.
+                let mut diagnostic = convert(&source.text, source.tokens(), d.clone());
+                if !source.insertions.is_empty() {
+                    let span = d.primary_span.as_ref().unwrap();
+                    let range = source.range(span.line, span.column);
+                    if diagnostic.message.contains("__editor_member") || range.start == range.end {
+                        continue;
+                    }
+                    diagnostic.range = range;
                 }
+                report.push(&source.uri, diagnostic);
             } else {
                 report.push(&self.uri(entry), issue(Range::default(), d.code, d.message));
             }
@@ -405,7 +474,10 @@ impl Job {
             return Ok(());
         }
         let mut facts = CheckFacts::default();
-        let checked = emitter::check(&mut arena, &parser.namespaces, root, app, &mut facts);
+        let checked = match suite_error {
+            Some(message) => Err(message),
+            None => emitter::check(&mut arena, &parser.namespaces, root, app, &mut facts),
+        };
         if let Err(message) = checked {
             let fallback = entry.to_path_buf();
             for d in lowering_errors(message) {
@@ -420,7 +492,30 @@ impl Job {
                     .unwrap_or((&fallback, Range::default()));
                 if let Some(source) = sources.get(path) {
                     if !d.message.contains("__editor_member") || source.insertions.is_empty() {
-                        report.push(&source.uri, issue(range, "LMK-SEMANTIC", d.message));
+                        let mut diagnostic = issue(range, "LMK-SEMANTIC", d.message);
+                        // The frontend records enclosing call sites separately
+                        // from the failing expression. Preserve that stack
+                        // across files and translate each overlay to UTF-16.
+                        let related: Vec<_> = d
+                            .secondary_spans
+                            .iter()
+                            .rev()
+                            .filter_map(|span| {
+                                let caller = sources.get(&span.source_path)?;
+                                let at = caller.range(span.line, span.column);
+                                if caller.uri == source.uri && at == range {
+                                    return None;
+                                }
+                                Some(lsp_types::DiagnosticRelatedInformation {
+                                    location: Location::new(caller.uri.clone(), at),
+                                    message: "While checking this declaration or call".to_owned(),
+                                })
+                            })
+                            .collect();
+                        if !related.is_empty() {
+                            diagnostic.related_information = Some(related);
+                        }
+                        report.push(&source.uri, diagnostic);
                     }
                 }
             }

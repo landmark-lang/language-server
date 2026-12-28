@@ -45,6 +45,8 @@ pub struct Import {
 pub struct Analysis {
     /// A standard module imports from its own tree and has no implicit prelude.
     pub standard_root: Option<std::path::PathBuf>,
+    /// Selection from the owning package, independent of other open projects.
+    pub prelude: landmark_frontend::config::Prelude,
     pub tokens: Vec<Token>,
     pub pairs: Vec<Option<usize>>,
     pub inferred: std::collections::BTreeMap<lsp_types::Position, crate::check::Fact>,
@@ -465,6 +467,24 @@ impl Analysis {
             let ident = &self.tokens[name_at];
             let stop = signature_end.unwrap_or(name_at + 1).min(n);
             let mut detail = self.detail(text, i, stop);
+            if let Some(sig) = &mut signature {
+                // Keep the call site's responsibility visible in completion,
+                // hover and signature help, even before the compiler runs.
+                let mut prefix = "";
+                for modifier in self.tokens[..i].iter().rev() {
+                    match modifier.kind {
+                        K::External => {
+                            prefix = "unsafe foreign ";
+                            break;
+                        }
+                        K::Unsafe => prefix = "unsafe ",
+                        K::ScopeNamespace | K::ScopeClass | K::Final | K::Export | K::Comptime => {}
+                        _ => break,
+                    }
+                }
+                sig.label.insert_str(0, prefix);
+                detail.insert_str(0, prefix);
+            }
             if kind == Kind::VARIABLE && signature_end.is_none() && t.kind == K::Let {
                 if let Some(inferred) = &ty {
                     detail += &format!(": {inferred}");

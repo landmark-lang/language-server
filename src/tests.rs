@@ -144,7 +144,11 @@ fn completion_respects_receivers_lexical_scope_and_trivia() {
     let reference = labels("fn main(p: Ref[int]) { if true { let p: Task[int]; } p.");
     assert!(reference.contains(&"deref".to_owned()) && !reference.contains(&"of".to_owned()));
     assert_eq!(labels("fn main() { Option[int]::"), ["None", "Some"]);
-    assert!(labels("#").contains(&"operator".to_owned()));
+    let attributes = labels("#");
+    for label in ["operator", "header", "symbol", "cSize"] {
+        assert!(attributes.iter().any(|s| s == label));
+    }
+    assert!(!attributes.iter().any(|s| s == "native" || s == "intrinsic"));
     assert!(labels("fn main(){ /* outer /* nested */ ").is_empty());
     assert!(labels("fn main(){ // comment").is_empty());
     assert!(labels("fn main(){ let s = \"some text").is_empty());
@@ -386,4 +390,80 @@ fn main() { let w: Widget; w.paint([1, 2], "🌊,")"#;
         query(source.find("[1, 2]").unwrap() + 4)["activeParameter"],
         0
     );
+}
+
+/// Core and hosted packages can be open in the same workspace. A manifest
+/// reload must update completion even if the document has no imports.
+#[test]
+fn core_completion_and_unsafe_signatures() {
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("std");
+    let root = std::env::temp_dir().join(format!("lmk core index {}", std::process::id()));
+    fs::create_dir_all(root.join("src")).unwrap();
+    let manifest = root.join("config.json");
+    fs::write(&manifest, r#"{"name":"small","prelude":"core"}"#).unwrap();
+    let uri = Url::from_file_path(root.join("src/main.lmk")).unwrap();
+    let mut ws = Workspace::new(vec![root.clone()], Some(sdk));
+    let text=Text::new("/// Check a C header.\n#header(\"my.h\") unsafe foreign fn probe(value:int):int;\nfn main(){ ".into());
+    let pos = text.position(text.source.len());
+    ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+    ws.analyze(&uri);
+    let check = |ws: &Workspace, name: &str| {
+        ws.query("textDocument/completion", &uri, pos)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["label"] == name)
+    };
+    assert!(check(&ws, "Option") && !check(&ws, "Console"));
+    let decl = ws.index[&uri]
+        .symbols
+        .iter()
+        .find(|s| s.name == "probe")
+        .unwrap();
+    assert!(decl.detail.starts_with("unsafe foreign fn"));
+    assert_eq!(decl.docs.markdown, "Check a C header.");
+    assert!(decl
+        .signature
+        .as_ref()
+        .unwrap()
+        .label
+        .starts_with("unsafe foreign fn"));
+    fs::write(manifest, r#"{"name":"small"}"#).unwrap();
+    ws.relink(&uri);
+    assert!(check(&ws, "Console"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Partial buffers still have enough information for primitive assignments,
+/// including a result flowing through a method and property chain.
+#[test]
+fn local_conversion_checks_without_an_sdk() {
+    let mut ws = Workspace::default();
+    let uri: Url = "untitled:types".parse().unwrap();
+    let src = r#"class Leaf { public n: int; }
+class Tree { public fn leaf(this): Leaf { let v: Leaf; return v; } }
+fn main() {
+    let tree: Tree;
+    let text: string = tree.leaf().n;
+    let flag = true;
+    let mut n: int = flag;
+    n = "bad";
+    let ok: float64 = 4;
+    let converted: string = n as string;
+    tree.
+"#;
+    ws.open.insert(
+        uri.clone(),
+        Buffer {
+            text: Text::new(src.into()),
+            version: 1,
+        },
+    );
+    let issues = ws.analyze(&uri).unwrap().1;
+    let lines: Vec<_> = issues.iter().filter(|d| matches!(&d.code, Some(lsp_types::NumberOrString::String(code)) if code == "LSP-TYPE"))
+        .map(|d| d.range.start.line).collect();
+    assert_eq!(lines, [4, 6, 7], "{issues:?}");
 }

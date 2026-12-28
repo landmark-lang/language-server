@@ -8,6 +8,7 @@ use crate::{
     project,
     text::Text,
 };
+use landmark_frontend::config::Prelude;
 use lsp_types::{Diagnostic, TextDocumentContentChangeEvent, Uri as Url};
 use std::{
     collections::{HashMap, HashSet},
@@ -25,6 +26,7 @@ pub struct Workspace {
     pub open: HashMap<Url, Buffer>,
     pub index: HashMap<Url, Analysis>,
     pub prelude: Vec<Url>,
+    core: Vec<Url>,
     pub links: HashMap<Url, Vec<(Option<String>, Url)>>,
     pub roots: Vec<PathBuf>,
     pub sdk: Option<PathBuf>,
@@ -49,19 +51,39 @@ impl Workspace {
             sdk,
             ..Self::default()
         };
-        if let Some(path) = ws.sdk.as_ref().map(|s| s.join("std.lmk")) {
+        ws.core = ws.load_prelude(Prelude::Core);
+        ws.prelude = ws.load_prelude(Prelude::Hosted);
+        ws
+    }
+
+    /// Expand the hosted prelude's explicit core import. Older SDKs list
+    /// each module directly, so never inject core into an unrelated SDK.
+    fn load_prelude(&mut self, selection: Prelude) -> Vec<Url> {
+        let name = selection.module();
+        let mut files = Vec::new();
+        if let Some(path) = self.sdk.as_ref().map(|s| s.join(format!("{name}.lmk"))) {
             if let Some(text) = read_file(&path) {
-                let entry = Analysis::dependency(&text, "std::std");
+                let entry = Analysis::dependency(&text, &format!("std::{name}"));
                 for import in &entry.imports {
-                    if let Some(file) = ws.resolve(&path, import, path.parent()) {
-                        if ws.load(&file) {
-                            ws.prelude.push(file);
+                    if import.path == "std:core" {
+                        files.extend(self.core.iter().cloned());
+                    } else if let Some(file) = self.resolve(&path, import, path.parent()) {
+                        if self.load(&file) {
+                            files.push(file);
                         }
                     }
                 }
             }
         }
-        ws
+        files
+    }
+
+    /// Use a document's cached selection in both lookup and inference.
+    pub fn prelude_for(&self, uri: &Url) -> &[Url] {
+        match self.index.get(uri).map(|i| i.prelude) {
+            Some(Prelude::Core) => &self.core,
+            _ => &self.prelude,
+        }
     }
 
     /// Resolve the namespace once per snapshot. The parser, import links and
@@ -96,11 +118,15 @@ impl Workspace {
             return None;
         }
         let package;
+        let source;
         let (base, relative, root) = if let Some(module) = name.strip_prefix("std:") {
             let sdk = standard.or(self.sdk.as_deref())?;
             (sdk, module, sdk)
         } else {
-            let src = standard.or_else(|| project::source_root(doc, &self.roots))?;
+            source = standard
+                .map(Path::to_owned)
+                .or_else(|| project::source_root(doc, &self.roots))?;
+            let src = source.as_path();
             if let Some(module) = name.strip_prefix("self:") {
                 (src, module, src)
             } else if let Some((dependency, module)) = name.split_once(':') {
@@ -182,6 +208,14 @@ impl Workspace {
         let Some(index) = self.index.get(uri) else {
             return vec![];
         };
+        let selection = if index.standard_root.is_none() {
+            project::source_root(&path, &self.roots)
+                .and_then(|src| project::manifest(&src).ok())
+                .map(|m| m.prelude)
+                .unwrap_or_default()
+        } else {
+            Prelude::Hosted
+        };
         let mut diagnostics = index.diagnostics.clone();
         let mut links = vec![];
         for import in &index.imports {
@@ -202,6 +236,7 @@ impl Workspace {
         for (_, target) in &links {
             self.load(target);
         }
+        self.index.get_mut(uri).unwrap().prelude = selection;
         self.links.insert(uri.clone(), links);
         self.prune();
 
@@ -214,6 +249,7 @@ impl Workspace {
         let used: HashSet<_> = self
             .prelude
             .iter()
+            .chain(self.core.iter())
             .chain(self.links.values().flatten().map(|(_, u)| u))
             .collect();
         self.index
@@ -225,7 +261,10 @@ impl Workspace {
         self.index.remove(uri);
         self.links.remove(uri);
         self.prune();
-        if self.prelude.contains(uri) || self.links.values().flatten().any(|(_, u)| u == uri) {
+        if self.prelude.contains(uri)
+            || self.core.contains(uri)
+            || self.links.values().flatten().any(|(_, u)| u == uri)
+        {
             self.load(uri);
         }
     }

@@ -47,6 +47,13 @@ impl Workspace {
         let mut classes = HashMap::new();
         let mut methods = BTreeMap::new();
         let mut inferred = HashMap::new();
+        // Even without the SDK or a complete syntax tree, primitive
+        // conversions on a single, unambiguous expression are decidable.
+        // Leave overloads, casts and contextual expressions to lowering.
+        let mut assignments = HashMap::<usize, Ty>::new();
+        let primitive = |ty: &Ty| {
+            ty.integer() || ty.float() || matches!(ty.0.as_str(), "boolean" | "string" | "Context")
+        };
         let mut files = vec![uri];
         files.extend(
             self.links
@@ -57,7 +64,7 @@ impl Workspace {
                 .map(|(_, u)| u),
         );
         if index.standard_root.is_none() {
-            files.extend(&self.prelude);
+            files.extend(self.prelude_for(uri));
         }
         let mut seen = std::collections::HashSet::new();
         for file in files {
@@ -261,6 +268,32 @@ impl Workspace {
                     writable = false;
                 } else {
                     writable &= sym.writable;
+                }
+            }
+            if kind(j) == K::AssignEqual && prev != K::Colon && writable && primitive(&ty) {
+                assignments.insert(j, ty.clone());
+            }
+            if kind(j) == K::Semicolon && prev == K::AssignEqual && primitive(&ty) {
+                // Let declarations with a direct literal already have a
+                // precise diagnostic in the syntax index. For a variable or
+                // a call, use its resolved result rather than its spelling.
+                let annotated = i >= 5
+                    && kind(i - 3) == K::Colon
+                    && (kind(i - 5) == K::Let
+                        || (i >= 6 && kind(i - 5) == K::Mutable && kind(i - 6) == K::Let));
+                let expected = if annotated && (!t.is_literal() || j > i + 1) {
+                    Some(Ty::simple(&ts[i - 2].value))
+                } else {
+                    assignments.remove(&(i - 1))
+                };
+                if let Some(target) =
+                    expected.filter(|target| primitive(target) && !ty.converts_to(target, false))
+                {
+                    errors.push(issue(
+                        text.range(start(t), end(&ts[j - 1])),
+                        "LSP-TYPE",
+                        format!("Expected {}, found {}", target.label(), ty.label()),
+                    ));
                 }
             }
             if !writable && ts.get(j).is_some_and(|op| op.is_assignment()) && prev != K::Colon {

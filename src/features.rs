@@ -18,6 +18,8 @@ fn help(word: &str) -> Option<&'static str> {
         "__static" => "The process lifetime, released after global cleanup.",
         "__object" => "The lifetime of the enclosing receiver.",
         "lifetime" => "Declare a named arena owned by the current block.",
+        "unsafe" => "Assume responsibility for foreign memory, resource cleanup and call preconditions inside this block or function.",
+        "foreign" => "Declare a C function with #header and unsafe foreign fn. Calls require an unsafe scope.",
         "await" => "Wait for a Task[T] and obtain T. Only the current task suspends.",
         "ref" => "Borrow addressable storage as a Ref[T].",
         "defer" => "Run the expression when the enclosing scope exits.",
@@ -287,7 +289,7 @@ impl Workspace {
                 .get(uri)
                 .is_none_or(|i| i.standard_root.is_none())
         {
-            files.extend(self.prelude.iter().filter(|u| *u != uri));
+            files.extend(self.prelude_for(uri).iter().filter(|u| *u != uri));
         }
         for file in files {
             let Some(index) = self.index.get(file) else {
@@ -426,12 +428,19 @@ impl Workspace {
         }
         let before = if word.is_some() { at } else { after };
         if completion && before > 0 && ts[before - 1].kind == K::Annotation {
-            return json!([
-                {"label":"stringify","detail":"Convert a final array literal element by element using as string","kind":Item::KEYWORD},
-                {"label":"operator","detail":"Associate a base method with an operator","kind":Item::KEYWORD},
-                {"label":"native","detail":"Bind a runtime function","kind":Item::KEYWORD},
-                {"label":"intrinsic","detail":"Bind a compiler intrinsic","kind":Item::KEYWORD}
-            ]);
+            let mut items = vec![
+                json!({"label":"header","detail":"C header declaring an unsafe foreign function","kind":Item::KEYWORD}),
+                json!({"label":"symbol","detail":"C symbol bound to this Landmark name","kind":Item::KEYWORD}),
+                json!({"label":"cSize","detail":"Map named uint parameters or return to C size_t","kind":Item::KEYWORD}),
+                json!({"label":"stringify","detail":"Convert a final array literal element by element using as string","kind":Item::KEYWORD}),
+                json!({"label":"operator","detail":"Associate a base method with an operator","kind":Item::KEYWORD}),
+            ];
+            // The SDK alone can declare the compiler/runtime ABI directly.
+            if index.standard_root.is_some() {
+                items.push(json!({"label":"native","detail":"Bind a runtime function","kind":Item::KEYWORD}));
+                items.push(json!({"label":"intrinsic","detail":"Bind a compiler intrinsic","kind":Item::KEYWORD}));
+            }
+            return Value::Array(items);
         }
         let separator = before
             .checked_sub(1)
