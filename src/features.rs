@@ -15,7 +15,7 @@ const KEYWORDS:&str="as await base break class classified comptime continue defe
 fn help(word: &str) -> Option<&'static str> {
     Some(match word {
         "__local" => "The local arena of the function evaluating this argument.",
-        "__static" => "The process lifetime, released after global cleanup.",
+        "__static" => "The current event loop's static arena, released after its global cleanup.",
         "__object" => "The lifetime of the enclosing receiver.",
         "lifetime" => "Declare a named arena owned by the current block.",
         "unsafe" => "Assume responsibility for foreign memory, resource cleanup and call preconditions inside this block or function.",
@@ -473,7 +473,9 @@ impl Workspace {
             .and_then(|f| f.members.as_ref())
             .filter(|_| separator.is_some())
         {
-            if completion && !members.is_empty() {
+            // An empty worker allowlist is authoritative. Falling back to
+            // the lexical index here would reintroduce suspending methods.
+            if completion && (!members.is_empty() || fact.is_some_and(|f| f.pool_worker)) {
                 return Value::Array(
                     members
                         .iter()

@@ -414,6 +414,15 @@ impl Analysis {
                             K::Identifier => match self.tokens[rhs].value.as_str() {
                                 "new" | "copy" | "move" => Some("Ref".into()),
                                 "spawn" | "sleep" | "parallel" => Some("Task".into()),
+                                // Keep join methods available before overload
+                                // resolution or while the entry is incomplete.
+                                "Thread"
+                                    if self.kind(rhs + 1) == K::StaticReference
+                                        && self.name(rhs + 2).as_deref() == Some("start")
+                                        && self.kind(rhs + 3) == K::LParen =>
+                                {
+                                    Some("Task".into())
+                                }
                                 name if name.starts_with(char::is_uppercase) => Some(name.into()),
                                 _ => None,
                             },

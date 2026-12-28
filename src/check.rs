@@ -56,6 +56,10 @@ pub struct Fact {
     pub receiver: Option<String>,
     pub targets: Vec<Location>,
     pub members: Option<Vec<Member>>,
+    /// Prefer the worker's narrower member list when the same file is
+    /// indexed by both a standalone graph and its application's graph.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pool_worker: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -86,13 +90,21 @@ impl Report {
             // A program visits only the SDK methods it calls. Its partial
             // results must not hide other methods checked in the SDK tab.
             let all = self.facts.entry(uri.clone()).or_default();
-            let mut known: BTreeSet<_> = all.iter().map(|f| f.range.start).collect();
-            all.extend(
-                facts
-                    .iter()
-                    .filter(|f| known.insert(f.range.start))
-                    .cloned(),
-            );
+            let mut known: BTreeMap<_, _> = all
+                .iter()
+                .enumerate()
+                .map(|(i, f)| (f.range.start, i))
+                .collect();
+            for fact in facts {
+                if let Some(&i) = known.get(&fact.range.start) {
+                    if fact.pool_worker && !all[i].pool_worker {
+                        all[i] = fact.clone();
+                    }
+                } else {
+                    known.insert(fact.range.start, all.len());
+                    all.push(fact.clone());
+                }
+            }
         }
     }
 }
@@ -233,6 +245,31 @@ impl Job {
     /// namespace merely because the editor opened their parent directory.
     fn discover(&self) -> BTreeSet<PathBuf> {
         let mut files: BTreeSet<_> = self.buffers.keys().cloned().collect();
+        // A single-file window or a workspace rooted below src may omit
+        // the program that specializes an open generic. Include its real
+        // entry point without crawling unrelated siblings outside the workspace.
+        for file in self.buffers.keys() {
+            let Some(src) = project::source_root(file, &self.roots) else {
+                continue;
+            };
+            let Some(package) = src.parent().filter(|_| src.ends_with("src")) else {
+                continue;
+            };
+            if !package.join("config.json").is_file() || !file.starts_with(&src) {
+                continue;
+            }
+            let Ok(manifest) = project::manifest(&src) else {
+                continue;
+            };
+            let entry = src.join(if manifest.r#type == "app" {
+                "main.lmk"
+            } else {
+                "lib.lmk"
+            });
+            if !entry.is_symlink() && project::inside(&entry, &src) {
+                files.insert(entry);
+            }
+        }
         let mut pending: Vec<_> = self
             .roots
             .iter()
@@ -288,7 +325,14 @@ impl Job {
         for entries in [true, false] {
             let roots: Vec<_> = files
                 .iter()
-                .filter(|p| !entries || p.ends_with("main.lmk") || p.ends_with("lib.lmk"))
+                .filter(|p| {
+                    !entries
+                        || p.ends_with("main.lmk")
+                        || p.ends_with("lib.lmk")
+                        || p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s == "test.lmk" || s.ends_with("_test.lmk"))
+                })
                 .collect();
             let results: Vec<_> = roots
                 .par_iter()
@@ -536,6 +580,16 @@ impl Job {
                 source.range(node.line, node.column),
             ))
         };
+        // A direct start in a module initializer recursively initializes
+        // that module. The runtime rejects the launch before creating a
+        // thread. Use resolved intrinsics so unrelated start methods and
+        // callbacks stored for later execution never produce this error.
+        for &site in &facts.global_thread_starts {
+            if let Some(loc) = arena.get(site).and_then(location) {
+                report.push(&loc.uri, issue(loc.range, "LSP-THREAD-INIT",
+                    "Cannot start a thread in a global initializer. Call Thread::start after initialization."));
+            }
+        }
         let sites: BTreeSet<_> = facts
             .types
             .keys()
@@ -598,6 +652,7 @@ impl Job {
                 receiver,
                 targets,
                 members,
+                pool_worker: facts.worker_sites.contains(&site),
             });
         }
         Ok(())

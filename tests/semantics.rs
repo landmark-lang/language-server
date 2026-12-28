@@ -420,3 +420,164 @@ fn package_suites_check_their_signatures_and_unsaved_dependencies() {
     assert!(!root.join("build").exists() && !root.join("dist").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A standalone editor window has no workspace discovery pass for siblings.
+/// Only the application supplies the concrete type argument for this helper.
+#[test]
+fn opening_a_single_nested_module_checks_its_concrete_callers() {
+    let root = std::env::temp_dir().join(format!("Landmark single {}", std::process::id()));
+    let nested = root.join("src/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(root.join("config.json"), r#"{"name":"demo","type":"app"}"#).unwrap();
+    fs::write(
+        root.join("src/main.lmk"),
+        r#"import "self:nested/helper"; fn main(){let value=convert(42);}"#,
+    )
+    .unwrap();
+    let helper = nested.join("helper.lmk");
+    let valid = "fn convert[type T](input:T):T{return input;}";
+    fs::write(&helper, valid).unwrap();
+    for roots in [vec![], vec![nested.clone()]] {
+        let invalid = "fn convert[type T](input:T):string{return input;}";
+        let draft = check(&roots, &sdk().join("lib"), &[(&helper, invalid)]);
+        assert!(
+            draft["diagnostics"][uri(&helper)]
+                .to_string()
+                .contains("Expected string, got int"),
+            "{draft}"
+        );
+        assert_eq!(
+            check(&roots, &sdk().join("lib"), &[(&helper, valid)])["diagnostics"],
+            json!({})
+        );
+    }
+    assert_eq!(fs::read_to_string(&helper).unwrap(), valid);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Check the compiler's real transfer rules together in one unsaved file.
+/// Recovery after a failed launch must preserve the following statements.
+#[test]
+fn dedicated_threads_validate_entries_and_nested_transfer_types() {
+    let errors = single(
+        r#"import "std:async/channel";
+class Request { public values: Array[int]; }
+enum Response { Failed, Ready(AtomicInt) }
+fn useRef(p: Ref[int]): int {return 1;}
+fn useRequest(r: Request): int {return 1;}
+fn useLocal(q: Channel[int]): int {return 1;}
+fn useTask(t: Task[int]): int {return await t;}
+fn badOutput(): Response {return Failed;}
+fn count(): int {return 1;}
+fn main(){
+    let x = 42;
+    let t = Thread::start(__local, count);
+    let a = Thread::start(__local, useRef, copy(__local, 1));
+    let b = Thread::start(__local, useRequest, Request { values: [2] });
+    let c = Thread::start(__local, useLocal, Channel[int]::new(__local, 1));
+    let d = Thread::start(__local, useTask, t);
+    let e = Thread::start(__local, badOutput);
+    let f = Thread::start(__local, fn(): int { return x; });
+    let answer: int = await t;
+}"#,
+    );
+    let issues = errors["diagnostics"].as_array().unwrap();
+    let expected = [
+        (12, "Ref[int] as input"),
+        (13, "Array[int] as input"),
+        (14, "across event loops"),
+        (15, "Task[int] as input"),
+        (16, "AtomicInt as output"),
+        (17, "named function without captures"),
+    ];
+    assert_eq!(issues.len(), expected.len(), "{issues:?}");
+    for (line, reason) in expected {
+        assert!(
+            issues.iter().any(|d| d["range"]["start"]["line"] == line
+                && d["severity"] == 1
+                && d["message"].as_str().unwrap().contains(reason)),
+            "{line} {reason}: {issues:?}"
+        );
+    }
+}
+
+/// A direct module launch always fails at runtime. An unrelated start
+/// method and an entry stored in a closure do not launch during initialization.
+#[test]
+fn thread_initialization_diagnostics_use_resolved_calls() {
+    let report = single(
+        r#"class Service { public fn start(): int {return 1;} }
+fn value():int {return 2;}
+let other = Service::start();
+let later = fn():int {return await Thread::start(__local, value);};
+let early = Thread::start(__static, value);
+fn main(){let result = await Thread::start(__local, value);}"#,
+    );
+    let issues = report["diagnostics"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0]["code"], "LSP-THREAD-INIT");
+    assert_eq!(
+        issues[0]["range"]["start"],
+        json!({"line":4,"character":20})
+    );
+}
+
+/// A pool job is also lowered as an ordinary function. Completion must
+/// respect its stricter specialization regardless of traversal order.
+#[test]
+fn channel_completion_and_isolation_follow_the_entry_point() {
+    let source = r#"fn take(q:IntChannel):int{
+    q.;
+    return q.receive().unwrap();
+}
+fn send(q:IntChannel):boolean{return q.send(42);}
+fn delay(n:int):int {await sleep(__local, 1);return n;}
+fn main(){
+    let queue = IntChannel::new(__local, 3);
+    let a = parallel(__local, take, queue);
+    let b = parallel(__local, send, queue);
+    let c = parallel(__local, delay, 42);
+    let result: int = await a;
+}"#;
+    let suggestions = |report: &Value| -> Vec<String> {
+        report["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["range"]["start"] == json!({"line":1,"character":6}))
+            .and_then(|f| f["members"].as_array())
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let pool = single(source);
+    let issues = pool["diagnostics"].as_array().unwrap();
+    for line in [2, 4, 5] {
+        assert!(
+            issues.iter().any(|d| d["range"]["start"]["line"] == line
+                && d["message"].as_str().unwrap().contains("Worker isolation")),
+            "{issues:?}"
+        );
+    }
+    let allowed = suggestions(&pool);
+    for name in ["trySend", "receiveOr", "size", "isClosed", "close"] {
+        assert!(allowed.iter().any(|item| item == name), "{allowed:?}");
+    }
+    for name in ["send", "receive", "tryReceive"] {
+        assert!(!allowed.iter().any(|item| item == name), "{allowed:?}");
+    }
+    let dedicated = single(&source.replace("parallel(", "Thread::start("));
+    assert!(
+        dedicated["diagnostics"].is_null(),
+        "{}",
+        dedicated["diagnostics"]
+    );
+    let all = suggestions(&dedicated);
+    assert!(all.iter().any(|name| name == "receive") && all.iter().any(|name| name == "send"));
+    assert!(dedicated["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["range"]["start"]["line"] == 8 && f["types"] == json!(["Task[int]"])));
+}

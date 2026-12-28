@@ -141,6 +141,12 @@ fn completion_respects_receivers_lexical_scope_and_trivia() {
     assert!(static_ref.contains(&"of".to_owned()) && !static_ref.contains(&"deref".to_owned()));
     let task = labels("fn main(p: Ref[int]) { if true { let p: Task[int]; p.");
     assert!(task.contains(&"cancel".to_owned()) && !task.contains(&"deref".to_owned()));
+    // Before semantic resolution the static receiver is Thread, but
+    // the binding holds the joining task.
+    let join = labels("fn main(){ let join = Thread::start(__local, entry); join.");
+    assert!(
+        join.iter().any(|label| label == "cancel") && join.iter().any(|label| label == "outcome")
+    );
     let reference = labels("fn main(p: Ref[int]) { if true { let p: Task[int]; } p.");
     assert!(reference.contains(&"deref".to_owned()) && !reference.contains(&"of".to_owned()));
     assert_eq!(labels("fn main() { Option[int]::"), ["None", "Some"]);
