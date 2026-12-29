@@ -89,10 +89,14 @@ fn valid_sdk_examples_and_fixtures_have_clean_diagnostics() {
             // separated from a declaration or lost behind attributes also fails.
             let index = &ws.index[&uri];
             if index.standard_root.is_some() {
-                use landmark_frontend::ast::{SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL};
+                use landmark_frontend::ast::{
+                    SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL, SCOPE_LIBRARY,
+                };
                 for symbol in &index.symbols {
                     if symbol.local.is_none()
-                        && symbol.scope & (SCOPE_EXCLUSIVE | SCOPE_INTERNAL | SCOPE_CLASSIFIED) == 0
+                        && symbol.scope
+                            & (SCOPE_EXCLUSIVE | SCOPE_INTERNAL | SCOPE_CLASSIFIED | SCOPE_LIBRARY)
+                            == 0
                         && symbol.docs.markdown.trim().is_empty()
                     {
                         issues.push(format!(
@@ -472,4 +476,60 @@ fn main() {
     let lines: Vec<_> = issues.iter().filter(|d| matches!(&d.code, Some(lsp_types::NumberOrString::String(code)) if code == "LSP-TYPE"))
         .map(|d| d.range.start.line).collect();
     assert_eq!(lines, [4, 6, 7], "{issues:?}");
+}
+
+/// The fast index must distinguish an SDK sibling from a consumer even in a
+/// single workspace, before the background compiler sees a complete body.
+#[test]
+fn library_scope_in_partial_buffers() {
+    let root = std::env::temp_dir().join(format!("lmk_library_{}", std::process::id()));
+    let sdk = root.join("std");
+    fs::create_dir_all(&sdk).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        sdk.join("vault.lmk"),
+        r#"
+        class Vault {
+            /// Only other SDK modules can read this.
+            __library__ public fn read(this): int {return 1;}
+            public fn visible(this): int {return 2;}
+        }
+        __library__ impl Vault { fn extra(this) {} }
+        __library__ fn helper() {}
+    "#,
+    )
+    .unwrap();
+    let mut ws = Workspace::new(vec![root.clone()], Some(sdk.clone()));
+    for (path, sibling) in [
+        (sdk.join("api.lmk"), true),
+        (root.join("src/main.lmk"), false),
+    ] {
+        let uri = Url::from_file_path(&path).unwrap();
+        let text =
+            Text::new(r#"import "std:vault"; fn useVault(v:Vault){ helper(); v.read(); v."#.into());
+        let pos = text.position(text.source.len());
+        ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+        let issues = ws.analyze(&uri).unwrap().1;
+        assert_eq!(
+            issues
+                .iter()
+                .filter(|d| d.message.contains("__library__"))
+                .count(),
+            if sibling { 0 } else { 2 },
+            "{issues:?}"
+        );
+        let completion = ws.query("textDocument/completion", &uri, pos);
+        let labels = completion.as_array().unwrap();
+        for name in ["read", "extra", "visible"] {
+            assert_eq!(
+                labels.iter().any(|i| i["label"] == name),
+                sibling || name == "visible",
+                "{completion}"
+            );
+        }
+        if sibling {
+            assert!(completion.to_string().contains("Only other SDK modules"));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }

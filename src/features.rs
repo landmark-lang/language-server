@@ -11,9 +11,10 @@ use lsp_types::{CompletionItemKind as Item, Position, Range, SymbolKind as Kind,
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-const KEYWORDS:&str="as await base break class classified comptime continue defer else enum exclusive export final fn for foreign forever if impl import internal is let lifetime match mut public ref return sizeof this tuple type typename typeof union unsafe when while Self Base __declared __local __object __static true false None Some try catch panic";
+const KEYWORDS:&str="as await base break class classified comptime continue defer else enum exclusive export final fn for foreign forever if impl import internal is let lifetime match mut public ref return sizeof this tuple type typename typeof union unsafe when while Self Base __library__ __declared __local __object __static true false None Some try catch panic";
 fn help(word: &str) -> Option<&'static str> {
     Some(match word {
+        "__library__" => "Limit access to this package, including its sibling modules. The standard library is a separate package.",
         "__local" => "The local arena of the function evaluating this argument.",
         "__static" => "The current event loop's static arena, released after its global cleanup.",
         "__object" => "The lifetime of the enclosing receiver.",
@@ -302,6 +303,7 @@ impl Workspace {
                 if Access::denied(
                     symbol.scope,
                     file == uri,
+                    self.same_library(uri, file),
                     owner.is_some() && caller == owner,
                 )
                 .is_some()

@@ -21,6 +21,7 @@ impl Documentation {
             if matches!(
                 last.value.as_str(),
                 "internal"
+                    | "__library__"
                     | "classified"
                     | "exclusive"
                     | "export"

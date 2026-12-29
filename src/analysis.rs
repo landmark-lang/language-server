@@ -43,6 +43,8 @@ pub struct Import {
 
 #[derive(Default)]
 pub struct Analysis {
+    /// Package identity for visibility checks on incomplete source.
+    pub library_root: Option<std::path::PathBuf>,
     /// A standard module imports from its own tree and has no implicit prelude.
     pub standard_root: Option<std::path::PathBuf>,
     /// Selection from the owning package, independent of other open projects.
@@ -181,6 +183,7 @@ impl Analysis {
         let n = self.tokens.len() - 1;
         let size = text.source.len();
         let mut owners = std::collections::HashMap::new();
+        let mut scopes = std::collections::HashMap::new();
         let mut enums = std::collections::HashSet::new();
         let mut blocks: Vec<usize> = vec![];
         let mut parens = 0usize;
@@ -275,6 +278,13 @@ impl Analysis {
                     }
                     if self.kind(stop) == K::LBrace {
                         owners.insert(stop, name);
+                        // Namespace restrictions on a declaration also govern its members.
+                        scopes.insert(
+                            stop,
+                            self.modifiers(i)
+                                & (landmark_frontend::ast::SCOPE_LIBRARY
+                                    | landmark_frontend::ast::SCOPE_INTERNAL),
+                        );
                         if t.kind == K::Enum {
                             enums.insert(stop);
                         }
@@ -439,7 +449,10 @@ impl Analysis {
                     if parent.is_some_and(|b| enums.contains(&b))
                         && parens == 0
                         && brackets == 0
-                        && matches!(self.kind(i.saturating_sub(1)), K::LBrace | K::Comma)
+                        && matches!(
+                            self.kind(i.saturating_sub(1)),
+                            K::LBrace | K::Comma | K::ScopeNamespace | K::ScopeClass
+                        )
                         && matches!(next, K::LParen | K::Comma | K::RBrace | K::Eof) =>
                 {
                     name_at = i;
@@ -475,6 +488,8 @@ impl Analysis {
             }
             let ident = &self.tokens[name_at];
             let stop = signature_end.unwrap_or(name_at + 1).min(n);
+            let scope =
+                self.modifiers(i) | parent.and_then(|b| scopes.get(&b)).copied().unwrap_or(0);
             let mut detail = self.detail(text, i, stop);
             if let Some(sig) = &mut signature {
                 // Keep the call site's responsibility visible in completion,
@@ -493,6 +508,12 @@ impl Analysis {
                 }
                 sig.label.insert_str(0, prefix);
                 detail.insert_str(0, prefix);
+            }
+            if scope & landmark_frontend::ast::SCOPE_LIBRARY != 0 {
+                detail.insert_str(0, "__library__ ");
+                if let Some(sig) = &mut signature {
+                    sig.label.insert_str(0, "__library__ ");
+                }
             }
             if kind == Kind::VARIABLE && signature_end.is_none() && t.kind == K::Let {
                 if let Some(inferred) = &ty {
@@ -514,7 +535,7 @@ impl Analysis {
                 instance,
                 writable,
                 parameters,
-                scope: self.modifiers(i),
+                scope,
                 local: visibility,
                 selection: text.range(start(ident), end(ident)),
                 range: text.range(start(t), last.max(end(ident))),
@@ -525,11 +546,14 @@ impl Analysis {
     /// Keep completion visibility correct even when a broken declaration
     /// prevents the compiler from constructing the enclosing namespace.
     fn modifiers(&self, i: usize) -> u32 {
-        use landmark_frontend::ast::{SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL};
+        use landmark_frontend::ast::{
+            SCOPE_CLASSIFIED, SCOPE_EXCLUSIVE, SCOPE_INTERNAL, SCOPE_LIBRARY,
+        };
         let mut scope = 0;
         for token in self.tokens[..i].iter().rev().take(8) {
             match token.value.as_str() {
                 "internal" => scope |= SCOPE_INTERNAL,
+                "__library__" => scope |= SCOPE_LIBRARY,
                 "classified" => scope |= SCOPE_CLASSIFIED,
                 "exclusive" => scope |= SCOPE_EXCLUSIVE,
                 "export" | "public" | "comptime" | "foreign" | "final" | "unsafe"

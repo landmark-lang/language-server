@@ -156,6 +156,20 @@ impl Workspace {
                     if file == uri && sym.selection.start == pos {
                         continue;
                     }
+                    // Leave ambiguous overloads to the compiler. For an unambiguous
+                    // imported declaration enforce the boundary before following its type.
+                    if entries.len() == 1 && file != uri {
+                        if let Some(denied) =
+                            Access::denied(sym.scope, false, self.same_library(uri, file), false)
+                        {
+                            errors.push(issue(
+                                range(i),
+                                "LSP-ACCESS",
+                                format!("Cannot access {denied} {}", sym.name),
+                            ));
+                            continue;
+                        }
+                    }
                     if sym.kind == Kind::VARIABLE {
                         writable = sym.writable;
                         let ty = inferred
@@ -222,8 +236,12 @@ impl Workspace {
                 if candidates.next().is_some() {
                     break;
                 }
-                if let Some(denied) = Access::denied(sym.scope, file == uri, caller == Some(&ty.0))
-                {
+                if let Some(denied) = Access::denied(
+                    sym.scope,
+                    file == uri,
+                    self.same_library(uri, file),
+                    caller == Some(&ty.0),
+                ) {
                     errors.push(issue(
                         range(j),
                         "LSP-ACCESS",

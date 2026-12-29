@@ -100,7 +100,18 @@ impl Workspace {
             Analysis::dependency(text, &namespace)
         };
         index.standard_root = standard.map(Path::to_owned);
+        index.library_root = index
+            .standard_root
+            .clone()
+            .or_else(|| project::source_root(path, &self.roots));
         index
+    }
+
+    /// Compare resolved roots rather than workspace folders or import prefixes.
+    /// An untitled buffer has only its own namespace's privileges.
+    pub(crate) fn same_library(&self, caller: &Url, source: &Url) -> bool {
+        let root = |uri: &Url| self.index.get(uri)?.library_root.as_ref();
+        caller == source || root(caller).is_some_and(|r| Some(r) == root(source))
     }
 
     pub(crate) fn resolve(
