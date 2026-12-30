@@ -11,7 +11,7 @@ use lsp_types::{CompletionItemKind as Item, Position, Range, SymbolKind as Kind,
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-const KEYWORDS:&str="as await base break class classified comptime continue defer else enum exclusive export final fn for foreign forever if impl import internal is let lifetime match mut public ref return sizeof this tuple type typename typeof union unsafe when while Self Base __library__ __declared __local __object __static true false None Some try catch panic";
+const KEYWORDS:&str="as asm await base break class classified comptime continue defer else enum exclusive export final fn for foreign forever if impl import internal is let lifetime match mut public ref return sizeof this tuple type typename typeof union unsafe when while Self Base __library__ __declared __local __object __static true false None Some try catch panic";
 fn help(word: &str) -> Option<&'static str> {
     Some(match word {
         "__library__" => "Limit access to this package, including its sibling modules. The standard library is a separate package.",
@@ -19,6 +19,7 @@ fn help(word: &str) -> Option<&'static str> {
         "__static" => "The current event loop's static arena, released after its global cleanup.",
         "__object" => "The lifetime of the enclosing receiver.",
         "lifetime" => "Declare a named arena owned by the current block.",
+        "asm" => "Emit volatile GNU inline assembly inside unsafe code. Use asm(template : outputs : inputs : clobbers). The target C compiler checks instruction and register names.",
         "unsafe" => "Assume responsibility for foreign memory, resource cleanup and call preconditions inside this block or function.",
         "foreign" => "Declare a C function with #header and unsafe foreign fn. Calls require an unsafe scope.",
         "await" => "Wait for a Task[T] and obtain T. Only the current task suspends.",

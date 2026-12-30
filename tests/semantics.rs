@@ -581,3 +581,26 @@ fn main(){
         .iter()
         .any(|f| f["range"]["start"]["line"] == 8 && f["types"] == json!(["Task[int]"])));
 }
+
+/// Assembly checks are semantic only. The editor must never execute the assembler.
+#[test]
+fn target_queries_and_asm_permissions() {
+    let report = single(
+        r#"fn main(){
+        let host = comptime(Target::arch());
+        if comptime(Target::os()=="linux") {unsafe {asm("nop");}}
+        asm("nop");
+        unsafe {let value = 1; asm("" : "=r"(value));}
+    }"#,
+    );
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for msg in ["requires an unsafe", "writable runtime storage"] {
+        assert!(
+            errors
+                .iter()
+                .any(|d| d["message"].as_str().unwrap().contains(msg)),
+            "{errors:?}"
+        );
+    }
+}
