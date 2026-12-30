@@ -434,6 +434,7 @@ impl Workspace {
                 json!({"label":"header","detail":"C header declaring an unsafe foreign function","kind":Item::KEYWORD}),
                 json!({"label":"symbol","detail":"C symbol bound to this Landmark name","kind":Item::KEYWORD}),
                 json!({"label":"cSize","detail":"Map named uint parameters or return to C size_t","kind":Item::KEYWORD}),
+                json!({"label":"cMutable","detail":"Lend named Array[byte] buffers to a C function for writing","kind":Item::KEYWORD}),
                 json!({"label":"stringify","detail":"Convert a final array literal element by element using as string","kind":Item::KEYWORD}),
                 json!({"label":"operator","detail":"Associate a base method with an operator","kind":Item::KEYWORD}),
             ];

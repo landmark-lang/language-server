@@ -155,7 +155,7 @@ fn completion_respects_receivers_lexical_scope_and_trivia() {
     assert!(reference.contains(&"deref".to_owned()) && !reference.contains(&"of".to_owned()));
     assert_eq!(labels("fn main() { Option[int]::"), ["None", "Some"]);
     let attributes = labels("#");
-    for label in ["operator", "header", "symbol", "cSize"] {
+    for label in ["operator", "header", "symbol", "cSize", "cMutable"] {
         assert!(attributes.iter().any(|s| s == label));
     }
     assert!(!attributes.iter().any(|s| s == "native" || s == "intrinsic"));
