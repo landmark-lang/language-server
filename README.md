@@ -27,7 +27,7 @@ When editing the standard library itself, the server recognizes a source tree by
 
 Send workspace folders or a root URI during initialization. Installed packages default to `$LMK_HOME/lib`. An absolute `initializationOptions.packageLibrary` overrides `LMK_LIB`, which overrides that default.
 
-The SDK supplies the prelude. Installed dependencies keep their own versioned namespace identities. The server reads package manifests and verifies an existing `lmk.lock` through the compiler library. It never installs packages, invokes a native compiler, runs build hooks or writes checksums, generated code or binaries. Mandatory Landmark `comptime` evaluation runs in the worker using the compiler's interpreter.
+The SDK supplies the prelude. Git and local path dependencies use the same project lock as the CLI. Run `lmc get --locked` to restore a missing Git snapshot. For an intentional change to a local path dependency, run `lmc get` to refresh its digest. The server follows verified development paths outside the workspace and rechecks open documents when the lock changes. Installed dependencies keep their own versioned namespace identities. The server reads package manifests and verifies an existing `lmk.lock` through the compiler library. It never installs packages, invokes a native compiler, runs build hooks or writes checksums, generated code or binaries. Mandatory Landmark `comptime` evaluation runs in the worker using the compiler's interpreter.
 
 ## Editing and scheduling
 

@@ -684,3 +684,48 @@ fn main(){
     assert_eq!(keyword["types"], json!(["Boxed[int]", "Boxed[string]"]));
     assert_eq!(keyword["targets"][0]["range"]["start"]["line"], 0);
 }
+
+/// A local development checkout can be outside the workspace and the SDK.
+/// Only a verified dependency should extend the reader's allowed roots.
+#[test]
+fn locked_path_dependency_outside_the_workspace() {
+    let tmp = std::env::temp_dir().join(format!("lmk_external_{}", std::process::id()));
+    let app = tmp.join("app");
+    let lib = tmp.join("cache");
+    let dep = tmp.join("meter");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        app.join("config.json"),
+        r#"{"name":"demo","type":"app","dependencies":[{"name":"meter","path":"../meter"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.lmk"),
+        r#"import "meter:lib"; fn main(){let answer:int=measure();}"#,
+    )
+    .unwrap();
+    fs::write(
+        dep.join("config.json"),
+        r#"{"name":"meter","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let file = dep.join("src/lib.lmk");
+    fs::write(&file, "fn measure():int{return 17;}").unwrap();
+    landmark_frontend::packages::run(
+        "get",
+        &[format!("--path={}", app.display()), "--offline".into()],
+        &lib,
+    )
+    .unwrap();
+    let roots = [app.clone()];
+    let first = check(&roots, &lib, &[]);
+    assert_eq!(first["diagnostics"], json!({}), "{first}");
+    let lock = fs::read(app.join("lmk.lock")).unwrap();
+    fs::write(&file, "fn measure():int{return 18;}").unwrap();
+    assert!(check(&roots, &lib, &[])["diagnostics"]
+        .to_string()
+        .contains("lmk.lock"));
+    assert_eq!(fs::read(app.join("lmk.lock")).unwrap(), lock);
+    fs::remove_dir_all(tmp).unwrap();
+}

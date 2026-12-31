@@ -227,11 +227,9 @@ impl Server<'_> {
             "workspace/didChangeWatchedFiles" => {
                 for change in from_value::<DidChangeWatchedFilesParams>(n.params)?.changes {
                     self.ws.invalidate(&change.uri);
-                    if change
-                        .uri
-                        .to_file_path()
-                        .is_ok_and(|path| path.ends_with("config.json"))
-                    {
+                    if change.uri.to_file_path().is_ok_and(|path| {
+                        path.ends_with("config.json") || path.ends_with("lmk.lock")
+                    }) {
                         // A prelude switch also affects files without imports.
                         for key in self.ws.open.keys() {
                             self.dirty.insert(key.clone(), Instant::now());

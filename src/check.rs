@@ -378,19 +378,19 @@ impl Job {
         // document. Relative imports and std: imports must share an identity.
         let standard = project::standard_root(entry, Some(&self.sdk));
         let source;
-        let (src, package, mut manifest) = if let Some(root) = standard {
+        let (src, package, mut manifest, paths_allowed) = if let Some(root) = standard {
             let manifest = landmark_frontend::config::PackageManifest {
                 name: "std".into(),
                 ..Default::default()
             };
-            (root, root, manifest)
+            (root, root, manifest, vec![])
         } else {
             source = project::source_root(entry, &self.roots).ok_or("Missing source root")?;
             let src = source.as_path();
             let package = src.parent().filter(|_| src.ends_with("src")).unwrap_or(src);
             let manifest = project::manifest(src)?;
-            packages::verify(package, &self.lib, &manifest)?;
-            (src, package, manifest)
+            let verified = packages::verified_paths(package, &self.lib, &manifest)?;
+            (src, package, manifest, verified)
         };
         // Test roots use the compiler's generated main and package namespace.
         // Keep arbitrary standalone files as modules without requiring main.
@@ -429,7 +429,8 @@ impl Job {
             } else {
                 if suite.as_ref() != Some(&path)
                     && ![&allowed, &graph_sdk, &job.lib]
-                        .iter()
+                        .into_iter()
+                        .chain(&paths_allowed)
                         .any(|root| project::inside(&path, root))
                 {
                     return Err(format!("Cannot resolve source {file}"));
