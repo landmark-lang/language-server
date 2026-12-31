@@ -49,6 +49,8 @@ Write Markdown before a declaration and its attributes. Use `@param name descrip
 
 The server advertises `textDocument/signatureHelp` on opening parentheses and commas. It skips completed nested calls, generic arguments, array literals and closure bodies while finding the argument under the cursor. The implicit `this` receiver is omitted. The compiler's selected overload takes precedence. Before a semantic result arrives the index can narrow overloads using arity and exact literal types. Signature help retains the other visible overloads.
 
+The index treats `this`, `mut this` and `comptime this` as instance receivers. A named first parameter such as `comptime n: int` leaves a method static. The server keeps the compile-time requirement in imported declarations and displays it in hover, completion and signature help. Only explicit arguments advance the active parameter. For an unfinished call such as `"{0}".format(__local, [n]).`, the index follows a result type shared by the compile-time and runtime overloads. The compiler resolves the actual declaration and checks whether the receiver is known.
+
 ## Boundaries and verification
 
 Incomplete input may have only lexical information until enough of the graph parses. The worker has a 30-second deadline. Failures leave editing functional and are reported to the client. Native ABI compatibility, C compilation, linking and runtime behavior still require a build. The VSIX contains the native server and client. All standard library sources come from the local Landmark installation.

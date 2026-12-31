@@ -23,9 +23,12 @@ pub struct Symbol {
     /// Receiver type for a field or method. A local binding has a visibility
     /// interval instead. Global declarations are visible before their text.
     pub owner: Option<String>,
-    /// Fields and methods taking 'this' use dot access. Static methods
+    /// Fields and methods taking any form of 'this' use dot access. Static methods
     /// and enum variants are accessed through the type.
     pub instance: bool,
+    /// Preserve the receiver constraint even after indexing a closed import
+    /// and releasing its tokens. A comptime argument alone does not set it.
+    pub comptime_receiver: bool,
     pub scope: u32,
     pub local: Option<RangeInclusive<usize>>,
     pub ty: Option<String>,
@@ -141,7 +144,7 @@ impl Analysis {
 
     /// Keep nested type arguments so a chain can carry a receiver's type
     /// parameters through fields and method results on an incomplete edit.
-    fn nominal(&self, mut i: usize) -> Option<String> {
+    pub(crate) fn nominal(&self, mut i: usize) -> Option<String> {
         if matches!(self.kind(i), K::Mutable | K::Reference) {
             i += 1;
         }
@@ -251,6 +254,7 @@ impl Analysis {
             let mut ty = None;
             let mut member = None;
             let mut instance = false;
+            let mut comptime_receiver = false;
             let mut writable = false;
             let mut parameters = vec![];
             let mut visibility = local;
@@ -315,11 +319,24 @@ impl Analysis {
                         body = Some(stop);
                     }
                     if let Some(open) = (i + 1..stop).find(|&k| self.kind(k) == K::LParen) {
-                        instance = self.kind(open + 1) == K::This
-                            || (self.kind(open + 1) == K::Mutable
-                                && self.kind(open + 2) == K::This);
-                        writable = instance && self.kind(open + 1) == K::Mutable;
                         let close = pairs[open].filter(|&k| k <= stop).unwrap_or(stop);
+                        // Mirror the parameter grammar without depending on
+                        // a complete parameter list or a successful parse.
+                        let staged = self.kind(open + 1) == K::Comptime;
+                        let modifier = open + 1 + usize::from(staged);
+                        let mutable = self.kind(modifier) == K::Mutable;
+                        let receiver = modifier + usize::from(mutable);
+                        instance = receiver < close && self.kind(receiver) == K::This;
+                        comptime_receiver = instance && staged;
+                        writable = instance && mutable && !staged;
+                        if comptime_receiver && mutable {
+                            let token = &self.tokens[modifier];
+                            self.diagnostics.push(issue(
+                                text.range(start(token), end(token)),
+                                "LSP-MUTABILITY",
+                                "A comptime receiver cannot be mutable",
+                            ));
+                        }
                         if next == K::Identifier {
                             docs =
                                 Some(Documentation::before(&text.source, &self.tokens, pairs, i));
@@ -364,6 +381,7 @@ impl Analysis {
                                 range: selection,
                                 owner: None,
                                 instance: false,
+                                comptime_receiver: false,
                                 scope: 0,
                                 local: Some(start(param)..=last),
                                 detail: format!(
@@ -419,6 +437,7 @@ impl Analysis {
                             K::LiteralString => Some("string".into()),
                             K::LiteralBoolean => Some("boolean".into()),
                             K::LiteralContext => Some("Context".into()),
+                            K::Self_ => Some("Self".into()),
                             K::Reference => Some("Ref".into()),
                             K::LBracket => Some("Array".into()),
                             K::Identifier => match self.tokens[rhs].value.as_str() {
@@ -533,6 +552,7 @@ impl Analysis {
                 ty,
                 owner: member,
                 instance,
+                comptime_receiver,
                 writable,
                 parameters,
                 scope,

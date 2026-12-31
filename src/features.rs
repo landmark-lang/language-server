@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const KEYWORDS:&str="as asm await base break class classified comptime continue defer else enum exclusive export final fn for foreign forever if impl import internal is let lifetime match mut public ref return sizeof this tuple type typename typeof union unsafe when while Self Base __library__ __declared __local __object __static true false None Some try catch panic";
+const COMPTIME_RECEIVER: &str = "The receiver must be known at compile time. The method can use this in comptime expressions and cannot mutate it. Other arguments may arrive at runtime.";
+
 fn help(word: &str) -> Option<&'static str> {
     Some(match word {
         "__library__" => "Limit access to this package, including its sibling modules. The standard library is a separate package.",
@@ -20,16 +22,51 @@ fn help(word: &str) -> Option<&'static str> {
         "__object" => "The lifetime of the enclosing receiver.",
         "lifetime" => "Declare a named arena owned by the current block.",
         "asm" => "Emit volatile GNU inline assembly inside unsafe code. Use asm(template : outputs : inputs : clobbers). The target C compiler checks instruction and register names.",
+        "Self" => "The enclosing type, including its type arguments. Use this for the current instance.",
+        "match" => "Cover every enum variant or finish with _ => expression or name => expression to bind the remaining value.",
         "unsafe" => "Assume responsibility for foreign memory, resource cleanup and call preconditions inside this block or function.",
         "foreign" => "Declare a C function with #header and unsafe foreign fn. Calls require an unsafe scope.",
         "await" => "Wait for a Task[T] and obtain T. Only the current task suspends.",
         "ref" => "Borrow addressable storage as a Ref[T].",
         "defer" => "Run the expression when the enclosing scope exits.",
-        "comptime" => "Evaluate a Landmark expression or block during compilation.",
+        "comptime" => "Evaluate an expression or block during compilation, or require a known argument. Use comptime this for a known method receiver.",
+        "this" => "The current instance. Declare mut this to change it or comptime this to use its value at compile time.",
         "None" => "The empty variant of Option[T].",
         "Some" => "The populated variant of Option[T].",
         _ => return None,
     })
+}
+
+/// Offer receiver syntax only at the start of a named method's parameters.
+/// Skip the optional generic list using paired tokens, including on an
+/// unfinished declaration. An ordinary call or a callback has no such slot.
+fn receiver_slot(
+    index: &Analysis,
+    text: &crate::text::Text,
+    before: usize,
+) -> Option<&'static str> {
+    let ts = &index.tokens;
+    let mut open = before.checked_sub(1)?;
+    let staged = ts[open].kind == K::Comptime;
+    if staged {
+        open = open.checked_sub(1)?;
+    }
+    if ts[open].kind != K::LParen {
+        return None;
+    }
+    let mut name = open.checked_sub(1)?;
+    if ts[name].kind == K::RBracket {
+        name = index.pairs[name]?.checked_sub(1)?;
+    }
+    if ts[name].kind != K::Identifier || ts[name.checked_sub(1)?].kind != K::Function {
+        return None;
+    }
+    let pos = text.position(start(&ts[name]));
+    index
+        .symbols
+        .iter()
+        .any(|s| s.kind == Kind::METHOD && s.selection.start == pos)
+        .then_some(if staged { "this" } else { "comptime this" })
 }
 
 /// Comments can nest. A line comment marker in a block is ordinary text.
@@ -159,6 +196,9 @@ fn likely_overload<'a>(
         }
         pos += 1;
     }
+    // A literal can select the compile-time version of an otherwise
+    // identical method. Leave variables and expressions to the compiler.
+    let literal_receiver = at >= 2 && ts[at - 1].kind == K::DotClass && ts[at - 2].is_literal();
     let mut best = None;
     let mut score = None;
     for symbol in matching() {
@@ -178,6 +218,17 @@ fn likely_overload<'a>(
             best = Some(symbol);
             score = Some(exact);
         } else if score == Some(exact) && !best.is_some_and(|s| std::ptr::eq(s, symbol)) {
+            if let Some(previous) = best {
+                if literal_receiver
+                    && symbol.comptime_receiver != previous.comptime_receiver
+                    && symbol.signature.as_ref()?.label == previous.signature.as_ref()?.label
+                {
+                    if symbol.comptime_receiver {
+                        best = Some(symbol);
+                    }
+                    continue;
+                }
+            }
             best = None;
         }
     }
@@ -230,7 +281,14 @@ fn signatures(
             fallback = Some(signatures.len());
         }
         let mut info = json!({"label":signature.label,"parameters":parameters});
-        if !s.docs.markdown.is_empty() {
+        if s.comptime_receiver {
+            // The receiver is implicit. Describe the constraint without
+            // shifting a single parameter label or the active argument.
+            info["documentation"] = markup(&format!(
+                "**`comptime this`** {COMPTIME_RECEIVER}\n\n{}",
+                s.docs.markdown
+            ));
+        } else if !s.docs.markdown.is_empty() {
             info["documentation"] = markup(&s.docs.markdown);
         }
         signatures.push(info);
@@ -250,6 +308,19 @@ impl Workspace {
             .symbols
             .iter()
             .find(|s| s.selection == location.range)
+    }
+
+    /// The compiler specializes member types but omits implicit receivers.
+    /// Recover the compile-time contract in both completion and hover.
+    fn member_detail<'a>(
+        &'a self,
+        member: &'a crate::check::Member,
+    ) -> (&'a str, Option<&'a Symbol>) {
+        let declaration = self.declaration(&member.location);
+        let detail = declaration
+            .filter(|s| s.comptime_receiver)
+            .map_or(member.detail.as_str(), |s| s.detail.as_str());
+        (detail, declaration)
     }
 
     fn visible<'a>(
@@ -362,9 +433,13 @@ impl Workspace {
         if after > 0
             && end(&ts[after - 1]) >= offset
             && (completion
-                || ts
-                    .get(after)
-                    .is_none_or(|t| start(t) != offset || t.kind != K::Identifier))
+                || ts.get(after).is_none_or(|t| {
+                    start(t) != offset
+                        || !matches!(
+                            t.kind,
+                            K::Identifier | K::Self_ | K::This | K::Match | K::Comptime
+                        )
+                }))
         {
             at -= 1;
         }
@@ -406,6 +481,7 @@ impl Workspace {
                     | K::LiteralContext
                     | K::This
                     | K::Self_
+                    | K::Match
                     | K::Function
                     | K::Tuple
                     | K::Reference
@@ -430,6 +506,15 @@ impl Workspace {
             return Value::Null;
         }
         let before = if word.is_some() { at } else { after };
+        if !completion
+            && !definition
+            && argument.is_none()
+            && word.is_some_and(|t| t.kind == K::Comptime)
+            && ts.get(at + 1).is_some_and(|t| t.kind == K::This)
+        {
+            return json!({"contents":{"kind":"plaintext","value":COMPTIME_RECEIVER},
+                "range":buffer.text.range(start(&ts[at]),end(&ts[at+1]))});
+        }
         if completion && before > 0 && ts[before - 1].kind == K::Annotation {
             let mut items = vec![
                 json!({"label":"header","detail":"C header declaring an unsafe foreign function","kind":Item::KEYWORD}),
@@ -463,8 +548,16 @@ impl Workspace {
             .get(uri)
             .and_then(|facts| facts.iter().find(|f| f.range.start == site))
             .or_else(|| index.inferred.get(&site));
+        // A resolved record literal supplies its concrete type but may
+        // have no call target. Self still navigates to the lexical owner.
+        let lexical_self = word
+            .filter(|w| matches!(w.kind, K::Self_ | K::This))
+            .and_then(|_| index.inferred.get(&site));
         if definition {
-            if let Some(fact) = fact.filter(|f| !f.targets.is_empty()) {
+            if let Some(fact) = fact
+                .filter(|f| !f.targets.is_empty())
+                .or(lexical_self.filter(|f| !f.targets.is_empty()))
+            {
                 return if fact.targets.len() == 1 {
                     json!(fact.targets[0])
                 } else {
@@ -472,7 +565,9 @@ impl Workspace {
                 };
             }
         }
-        let target = fact.and_then(|f| f.targets.first());
+        let target = fact
+            .and_then(|f| f.targets.first())
+            .or_else(|| lexical_self.and_then(|f| f.targets.first()));
         if let Some(members) = fact
             .and_then(|f| f.members.as_ref())
             .filter(|_| separator.is_some())
@@ -484,12 +579,8 @@ impl Workspace {
                     members
                         .iter()
                         .map(|m| {
-                            completion_item(
-                                &m.name,
-                                m.kind,
-                                &m.detail,
-                                self.declaration(&m.location),
-                            )
+                            let (detail, declaration) = self.member_detail(m);
+                            completion_item(&m.name, m.kind, detail, declaration)
                         })
                         .collect(),
                 );
@@ -504,8 +595,9 @@ impl Workspace {
                     return json!(m.location);
                 }
                 if !completion {
-                    let docs = self.declaration(&m.location).map(|s| &s.docs);
-                    return json!({"contents":hover(&m.detail,docs),"range":buffer.text.range(start(&ts[at]),end(&ts[at]))});
+                    let (detail, declaration) = self.member_detail(m);
+                    let docs = declaration.map(|s| &s.docs);
+                    return json!({"contents":hover(detail,docs),"range":buffer.text.range(start(&ts[at]),end(&ts[at]))});
                 }
             }
         }
@@ -593,6 +685,12 @@ impl Workspace {
                 });
             }
             if separator.is_none() {
+                if let Some(label) = receiver_slot(index, &buffer.text, before) {
+                    items.insert(
+                        label,
+                        completion_item(label, Item::KEYWORD, COMPTIME_RECEIVER, None),
+                    );
+                }
                 for name in KEYWORDS.split_whitespace() {
                     items.entry(name).or_insert_with(
                         || json!({"label":name,"kind":Item::KEYWORD,"detail":help(name)}),
@@ -628,12 +726,24 @@ impl Workspace {
         });
         let ty = fact
             .filter(|f| !f.types.is_empty())
+            .or_else(|| lexical_self.filter(|f| !f.types.is_empty()))
             .map(|f| f.types.join(" | "));
+        if !definition && word.kind == K::This {
+            if let Some(ty) = &ty {
+                let staged = index
+                    .symbols
+                    .iter()
+                    .any(|s| s.comptime_receiver && s.range.start <= pos && pos <= s.range.end);
+                let prefix = if staged { "comptime " } else { "" };
+                return json!({"contents":{"language":"lmk","value":format!("{prefix}this: {ty}")},"range":range});
+            }
+        }
         if let Some(c) = candidate {
             if definition {
                 return json!({"uri":c.uri,"range":c.symbol.selection});
             }
             let detail = match ty {
+                Some(t) if word.kind == K::Self_ => format!("Self = {t}"),
                 Some(t) if c.symbol.kind == Kind::VARIABLE || c.symbol.kind == Kind::FIELD => {
                     format!("{}: {t}", word.value)
                 }

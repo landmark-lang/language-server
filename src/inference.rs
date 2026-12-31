@@ -46,6 +46,7 @@ impl Workspace {
         let mut declarations = Declarations::new();
         let mut classes = HashMap::new();
         let mut methods = BTreeMap::new();
+        let mut owners = BTreeMap::new();
         let mut inferred = HashMap::new();
         // Even without the SDK or a complete syntax tree, primitive
         // conversions on a single, unambiguous expression are decidable.
@@ -81,7 +82,10 @@ impl Workspace {
                 if symbol.kind == Kind::METHOD && file == uri {
                     methods.insert(symbol.range.start, symbol);
                 }
-                if matches!(symbol.kind, Kind::CLASS | Kind::ENUM) {
+                if matches!(symbol.kind, Kind::CLASS | Kind::ENUM | Kind::INTERFACE) {
+                    if file == uri {
+                        owners.insert(symbol.range.start, symbol);
+                    }
                     classes.entry(symbol.name.as_str()).or_insert(symbol);
                 }
                 declarations
@@ -95,16 +99,19 @@ impl Workspace {
             let prev = i.checked_sub(1).map_or(K::Eof, kind);
             if matches!(
                 prev,
-                K::DotClass | K::StaticReference | K::Let | K::Mutable | K::Function
-            ) || !matches!(
-                t.kind,
-                K::This
-                    | K::Identifier
-                    | K::LiteralString
-                    | K::LiteralInt
-                    | K::LiteralBoolean
-                    | K::LiteralFloat
-            ) {
+                K::DotClass | K::StaticReference | K::Let | K::Function
+            ) || (prev == K::Mutable && t.kind != K::Self_)
+                || !matches!(
+                    t.kind,
+                    K::This
+                        | K::Self_
+                        | K::Identifier
+                        | K::LiteralString
+                        | K::LiteralInt
+                        | K::LiteralBoolean
+                        | K::LiteralFloat
+                )
+            {
                 continue;
             }
             let pos = range(i).start;
@@ -113,22 +120,55 @@ impl Workspace {
                 .next_back()
                 .map(|(_, s)| *s)
                 .filter(|s| pos <= s.range.end);
-            let caller = method.and_then(|s| s.owner.as_deref());
+            // Method ownership also covers impl blocks. A field can mention Self
+            // outside any method, including inside a nested generic argument.
+            let caller = method.and_then(|s| s.owner.as_deref()).or_else(|| {
+                owners
+                    .range(..=pos)
+                    .next_back()
+                    .map(|(_, s)| *s)
+                    .filter(|s| pos <= s.range.end)
+                    .map(|s| s.name.as_str())
+            });
+            let owner_type = |name: &str| {
+                Ty(
+                    name.into(),
+                    classes
+                        .get(name)
+                        .map(|s| s.parameters.iter().map(|p| Ty::simple(p)).collect())
+                        .unwrap_or_default(),
+                )
+            };
+            let resolve = |label: &str| {
+                let ty = Ty::from_label(label);
+                if let Some(owner) = caller.filter(|_| label.contains("Self")) {
+                    substitute(&ty, &owner_type(owner), &[])
+                } else {
+                    ty
+                }
+            };
             let mut writable = !t.is_literal();
             let mut j = i + 1;
             let mut ty = match t.kind {
-                K::This => {
+                K::This | K::Self_ => {
                     let Some(owner) = caller else { continue };
-                    writable = method.is_some_and(|m| m.writable);
-                    let mut ty = Ty::simple(owner);
-                    if let Some(class) = classes.get(owner) {
-                        ty.1 = class.parameters.iter().map(|p| Ty::simple(p)).collect();
-                    }
+                    writable = t.kind == K::This && method.is_some_and(|m| m.writable);
+                    let ty = owner_type(owner);
+                    let targets = declarations
+                        .get(&("", owner))
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, sym)| {
+                            matches!(sym.kind, Kind::CLASS | Kind::ENUM | Kind::INTERFACE)
+                        })
+                        .map(|(u, sym)| Location::new((*u).clone(), sym.selection))
+                        .collect();
                     facts.insert(
                         pos,
                         Fact {
                             range: range(i),
                             types: vec![ty.label()],
+                            targets,
                             ..Default::default()
                         },
                     );
@@ -154,6 +194,20 @@ impl Workspace {
                         continue;
                     };
                     if file == uri && sym.selection.start == pos {
+                        if let Some(label) = sym
+                            .ty
+                            .as_deref()
+                            .filter(|s| s.contains("Self") && caller.is_some())
+                        {
+                            facts.insert(
+                                pos,
+                                Fact {
+                                    range: range(i),
+                                    types: vec![resolve(label).label()],
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         continue;
                     }
                     // Leave ambiguous overloads to the compiler. For an unambiguous
@@ -175,7 +229,7 @@ impl Workspace {
                         let ty = inferred
                             .get(&sym.selection.start)
                             .cloned()
-                            .or_else(|| sym.ty.as_deref().map(Ty::from_label))
+                            .or_else(|| sym.ty.as_deref().map(resolve))
                             .unwrap_or_default();
                         facts.insert(
                             pos,
@@ -188,7 +242,18 @@ impl Workspace {
                         );
                         ty
                     } else if matches!(sym.kind, Kind::CLASS | Kind::ENUM) {
-                        Ty::simple(&sym.name)
+                        if kind(j) == K::LBracket {
+                            let Some(close) = index.pairs[j] else {
+                                continue;
+                            };
+                            let Some(label) = index.nominal(i) else {
+                                continue;
+                            };
+                            j = close + 1;
+                            resolve(&label)
+                        } else {
+                            Ty::simple(&sym.name)
+                        }
                     } else if sym.kind == Kind::FUNCTION
                         && kind(j) == K::LParen
                         && entries.len() == 1
@@ -205,6 +270,19 @@ impl Workspace {
                 }
             };
 
+            // A record literal is a value of its declared type. Skip only the
+            // literal itself so subsequent members are still walked.
+            if kind(j) == K::LBrace
+                && (kind(j + 2) == K::Colon || kind(j + 1) == K::RBrace)
+                && matches!(t.kind, K::Self_ | K::Identifier)
+                && ty.0.starts_with(char::is_uppercase)
+            {
+                let Some(close) = index.pairs[j] else {
+                    continue;
+                };
+                j = close + 1;
+                writable = false;
+            }
             // A missing member after the dot still records its receiver for
             // completion. Never fabricate a target for an ambiguous overload.
             while !ty.0.is_empty() && matches!(kind(j), K::DotClass | K::StaticReference) {
@@ -229,11 +307,29 @@ impl Workspace {
                 else {
                     break;
                 };
-                let mut candidates = entries.iter().filter(|(_, s)| s.instance == instance);
+                let mut candidates = entries
+                    .iter()
+                    .filter(|(_, s)| s.instance == instance)
+                    .peekable();
                 let Some(&(file, sym)) = candidates.next() else {
                     break;
                 };
-                if candidates.next().is_some() {
+                // A staged method and its runtime fallback often have the
+                // same result (for example, string.format). Carry that type
+                // across a partial chain without selecting a declaration.
+                let overloaded = candidates.peek().is_some();
+                if overloaded
+                    && (sym.kind != Kind::METHOD
+                        || sym.ty.is_none()
+                        || !entries.iter().any(|(_, s)| s.comptime_receiver)
+                        || candidates.any(|(other_file, other)| {
+                            *other_file != file
+                                || other.kind != sym.kind
+                                || other.ty != sym.ty
+                                || other.scope != sym.scope
+                                || other.writable != sym.writable
+                        }))
+                {
                     break;
                 }
                 if let Some(denied) = Access::denied(
@@ -261,11 +357,23 @@ impl Workspace {
                         format!("{} needs a mutable receiver", member.value),
                     ));
                 }
-                fact.targets
-                    .push(Location::new(file.clone(), sym.selection));
+                if !overloaded {
+                    fact.targets
+                        .push(Location::new(file.clone(), sym.selection));
+                }
                 let names = classes
                     .get(ty.0.as_str())
                     .map_or(&[][..], |s| s.parameters.as_slice());
+                if sym.kind == Kind::ENUM_MEMBER {
+                    fact.types = vec![ty.label()];
+                    j += 1;
+                    if kind(j) == K::LParen {
+                        let Some(close) = index.pairs[j] else { break };
+                        j = close + 1;
+                    }
+                    writable = false;
+                    continue;
+                }
                 let Some(result) = sym.ty.as_deref() else {
                     break;
                 };
@@ -288,7 +396,11 @@ impl Workspace {
                     writable &= sym.writable;
                 }
             }
-            if kind(j) == K::AssignEqual && prev != K::Colon && writable && primitive(&ty) {
+            // Type annotations are not writes to their type names.
+            if prev == K::Colon {
+                continue;
+            }
+            if kind(j) == K::AssignEqual && writable && primitive(&ty) {
                 assignments.insert(j, ty.clone());
             }
             if kind(j) == K::Semicolon && prev == K::AssignEqual && primitive(&ty) {
@@ -314,7 +426,7 @@ impl Workspace {
                     ));
                 }
             }
-            if !writable && ts.get(j).is_some_and(|op| op.is_assignment()) && prev != K::Colon {
+            if !writable && ts.get(j).is_some_and(|op| op.is_assignment()) {
                 errors.push(issue(
                     range(j),
                     "LSP-MUTABILITY",

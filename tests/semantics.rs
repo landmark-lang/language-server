@@ -116,6 +116,33 @@ fn main(){
     assert!(good["diagnostics"].is_null(), "{good}");
 }
 
+/// Use the same receiver constraint as the compiler, including calls where
+/// a runtime overload makes a dynamic receiver legal.
+#[test]
+fn staged_receiver_selection_and_diagnostics() {
+    let declaration = "class Meter { public value:int;
+        public fn scale(comptime this, n:int):int{return comptime(this.value)*n;}
+    }";
+    let good = single(&format!(
+        "{declaration} fn main(){{comptime let m=Meter{{value:2}};let x=m.scale(3);}}"
+    ));
+    assert!(good["diagnostics"].is_null(), "{good}");
+    let bad = single(&format!(
+        "{declaration} fn main(){{let m:Meter;let x=m.scale(3);}}"
+    ));
+    assert!(
+        bad["diagnostics"]
+            .to_string()
+            .contains("this must be known at compile time"),
+        "{bad}"
+    );
+    let fallback = single(&format!(
+        "{declaration} impl Meter {{public fn scale(this,n:int):int{{return this.value*n;}}}}
+        fn main(){{let m:Meter;let x=m.scale(3);}}"
+    ));
+    assert!(fallback["diagnostics"].is_null(), "{fallback}");
+}
+
 #[test]
 fn member_completion_uses_concrete_type_and_access() {
     let report = single("fn main(){let p=copy(__local,1); p.deref().");
@@ -603,4 +630,57 @@ fn target_queries_and_asm_permissions() {
             "{errors:?}"
         );
     }
+}
+
+/// Missing cases use declaration order. A named catch-all is the original
+/// enum, so its methods are available without reinterpreting a payload.
+#[test]
+fn self_and_exhaustive_match_diagnostics() {
+    let report = single(
+        r#"enum State {
+        Active(int), Waiting, Complete,
+        fn initial():Self {return Self::Waiting;}
+        fn ready(this):boolean {return match this {Active(_)=>true,_=>false,};}
+    }
+    fn main(){
+        let current=State::initial();
+        let ok=match current {Active(n)=>true, other=>other.ready(),};
+        let n=match current {Active(i)=>i,};
+    }"#,
+    );
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Missing variants: Waiting, Complete"),
+        "{errors:?}"
+    );
+    assert_eq!(errors[0]["range"]["start"]["line"], 8);
+}
+
+/// Preserve all specializations instead of displaying whichever call was last.
+#[test]
+fn self_static_owner_keeps_concrete_type_arguments() {
+    let source = r#"class Boxed[type T] {
+    public value:T;
+    public fn make(x:T):Self {return Self {value:x};}
+    public fn copyOf(this):Self {return Self::make(this.value);}
+}
+fn main(){
+    let a=Boxed[int]::make(1).copyOf();
+    let b=Boxed[string]::make("text").copyOf();
+}"#;
+    let report = single(source);
+    assert!(report["diagnostics"].is_null(), "{report}");
+    let column = source.lines().nth(3).unwrap().find("Self::").unwrap();
+    let keyword = report["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["range"]["start"]["line"] == 3 && f["range"]["start"]["character"] == column)
+        .unwrap();
+    assert_eq!(keyword["types"], json!(["Boxed[int]", "Boxed[string]"]));
+    assert_eq!(keyword["targets"][0]["range"]["start"]["line"], 0);
 }

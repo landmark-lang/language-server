@@ -402,6 +402,112 @@ fn main() { let w: Widget; w.paint([1, 2], "🌊,")"#;
     );
 }
 
+/// Dependencies release their tokens. The receiver contract and the
+/// explicit call parameters must still be available for editor queries.
+#[test]
+fn comptime_receiver_survives_dependency_indexing() {
+    let source = "class Meter { public fn measure(comptime this, n: int): int {return n;}
+        public fn make(comptime n: int): Self {return Self {};} }";
+    let index = Analysis::dependency(&Text::new(source.into()), "meter");
+    let find = |name: &str| index.symbols.iter().find(|s| s.name == name).unwrap();
+    let method = find("measure");
+    assert!(method.instance && method.comptime_receiver && !method.writable);
+    assert_eq!(method.signature.as_ref().unwrap().arguments.len(), 1);
+    assert!(!find("make").instance && !find("make").comptime_receiver);
+    let invalid = Text::new("class Meter { fn edit(comptime mut this) {} }".into());
+    assert!(Analysis::new(&invalid, "meter")
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("comptime receiver cannot be mutable")));
+}
+
+/// Check the declaration index while the body is still incomplete and
+/// the compiler has no concrete specialization for this generic method.
+#[test]
+fn comptime_receiver_queries_in_partial_methods() {
+    let mut ws = Workspace::new(vec![], None);
+    let uri: Url = "untitled:receiver".parse().unwrap();
+    let source = r#"class Meter[type T] {
+    public value: T;
+    public fn scale(comptime this, a: int, b: int): Self {return this;}
+    public fn next(this): Self {return this;}
+    public fn next(comptime this): Self {return this;}
+    public fn make(comptime n: int): Self {return Self {};}
+}
+impl Meter { public fn inspect(comptime this) {
+    Self::make(1);
+    this.scale(1, 2).next()."#;
+    let text = Text::new(source.into());
+    ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+    ws.analyze(&uri).unwrap();
+    let query = |method: &str, offset| ws.query(method, &uri, ws.open[&uri].text.position(offset));
+    let end = query("textDocument/completion", source.len());
+    let items = end.as_array().unwrap();
+    assert!(items.iter().any(|i| i["label"] == "value"), "{end}");
+    assert!(items
+        .iter()
+        .any(|i| i["label"] == "scale" && i["detail"].as_str().unwrap().contains("comptime this")));
+    assert!(!items.iter().any(|i| i["label"] == "make"));
+    let statics = query(
+        "textDocument/completion",
+        source.find("::make").unwrap() + 2,
+    );
+    let items = statics.as_array().unwrap();
+    assert!(items.iter().any(|i| i["label"] == "make"), "{statics}");
+    assert!(!items.iter().any(|i| i["label"] == "scale"));
+    let receiver = source.rfind("this.scale").unwrap();
+    let hover = query("textDocument/hover", receiver);
+    assert!(
+        hover.to_string().contains("comptime this: Meter[T]"),
+        "{hover}"
+    );
+    let def = query("textDocument/definition", receiver + 5);
+    assert_eq!(def["range"]["start"]["line"], 2, "{def}");
+    let help = query(
+        "textDocument/signatureHelp",
+        source.find("2).next").unwrap(),
+    );
+    assert_eq!(help["activeParameter"], 1, "{help}");
+    let sig = &help["signatures"][0];
+    assert_eq!(sig["parameters"].as_array().unwrap().len(), 2);
+    assert!(sig["documentation"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("comptime this"));
+}
+
+/// The compound completion belongs only at the first parameter of a method.
+#[test]
+fn receiver_completion_does_not_leak_into_calls() {
+    let uri: Url = "untitled:slot".parse().unwrap();
+    for (source, label, wanted) in [
+        ("class A { fn f[type T](", "comptime this", true),
+        ("class A { fn f(comptime ", "this", true),
+        ("class A { fn f(n: int, ", "comptime this", false),
+        ("fn f(", "comptime this", false),
+        ("class A { fn f(this) { f(", "comptime this", false),
+    ] {
+        let mut ws = Workspace::new(vec![], None);
+        let text = Text::new(source.to_owned());
+        let pos = text.position(source.len());
+        ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+        ws.analyze(&uri).unwrap();
+        let items = ws.query("textDocument/completion", &uri, pos);
+        assert_eq!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == label
+                    && item["detail"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("known at compile time"))),
+            wanted,
+            "{source}"
+        );
+    }
+}
+
 /// Core and hosted packages can be open in the same workspace. A manifest
 /// reload must update completion even if the document has no imports.
 #[test]
@@ -532,4 +638,41 @@ fn library_scope_in_partial_buffers() {
         }
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+/// The fast editor path must work before a generic method is instantiated,
+/// even while a trailing member is incomplete and the worker cannot lower it.
+#[test]
+fn self_resolves_through_partial_generic_chains() {
+    let mut ws = Workspace::new(vec![], None);
+    let uri = "untitled:self".parse::<Url>().unwrap();
+    let prefix="class Pair[type T] { public value:T; public fn make(x:T):Self { return Self {value:x}; } public fn next(this):Self {return this;} } impl Pair { public fn test(this, other:Self):Self { ";
+    for tail in [
+        "Self::",
+        "Pair[T]::make(this.value).next().",
+        "Self::make(this.value).next().",
+        "other.next().",
+        "let x = Self {value:this.value}; x.",
+        "let x:Self = other; x.",
+    ] {
+        let source = format!("{prefix}{tail}");
+        let text = Text::new(source.clone());
+        let pos = text.position(source.len());
+        let keyword = text.position(source.find("Self").unwrap());
+        ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+        ws.analyze(&uri);
+        let result = ws.query("textDocument/completion", &uri, pos);
+        assert!(
+            result
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["label"] == if tail == "Self::" { "make" } else { "value" }),
+            "{tail} {result}"
+        );
+        let hover = ws.query("textDocument/hover", &uri, keyword);
+        assert!(hover.to_string().contains("Pair[T]"), "{hover}");
+        let def = ws.query("textDocument/definition", &uri, keyword);
+        assert_eq!(def["range"]["start"]["character"], 6);
+    }
 }
