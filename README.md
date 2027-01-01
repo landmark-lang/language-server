@@ -12,6 +12,8 @@ An anonymous function can omit parameter and return annotations when the surroun
 
 The server links the compiler's entry and payload checks for `Thread::start` and its isolated specialization for `parallel`. The frontend records which member sites were checked on a pool worker. When a body is also checked as an ordinary function or through another project entry, the restricted completion set takes precedence. A resolved `thread_start` directly in a global initializer receives `LSP-THREAD-INIT` because the runtime rejects the operation with `EBUSY`. The editor never starts user threads.
 
+The same check validates `SharedRef[T]` and `AtomicRef[T]` payloads before publication. It rejects nested loop-local handles and requires an explicit destination lifetime when materializing shared strings and arrays. Scalar reads are available to isolated workers. `OnceLock[T]` can be passed to dedicated threads, while `OnceCell[T]` remains local to one loop.
+
 ## Build and test
 
 Keep `compiler`, `std`, `lib`, `language-server` and `vscode-extension` alongside each other. From this directory, use a current stable Rust toolchain.

@@ -761,3 +761,27 @@ fn concrete_callback_facts_and_mismatches() {
         "{invalid}"
     );
 }
+
+/// Analyze safe and unsafe publications through the same checked emitter as lmc.
+#[test]
+fn shared_reference_payloads() {
+    let report = single(
+        r#"class State { public link: Ref[int]; }
+fn read(handle: SharedRef[int]): int {return handle.deref();}
+fn main(){
+    let number = SharedRef[int]::new(__local, 42);
+    let task = Thread::start(__local, read, number);
+    let answer: int = await task;
+    let bad = SharedRef[State]::new(__local, State { link: copy(__local, 1) });
+}"#,
+    );
+    let issues = report["diagnostics"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(
+        issues[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pointer-free"),
+        "{issues:?}"
+    );
+}
