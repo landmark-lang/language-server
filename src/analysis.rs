@@ -6,8 +6,8 @@ use crate::{
     documentation::{Documentation, Signature},
     text::Text,
 };
-use landmark_frontend::lexer::Lexer;
 pub use landmark_frontend::model::token::{end, start, Token, TokenKind as K};
+use landmark_frontend::{lexer::Lexer, semantic::Ty};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Range, SymbolKind as Kind};
 use std::ops::RangeInclusive;
 
@@ -35,6 +35,8 @@ pub struct Symbol {
     pub writable: bool,
     /// Generic names in declaration order, used before specialization.
     pub parameters: Vec<String>,
+    /// Structural input types survive token eviction for closed imports.
+    pub inputs: Vec<Ty>,
 }
 
 #[derive(Debug)]
@@ -144,31 +146,78 @@ impl Analysis {
 
     /// Keep nested type arguments so a chain can carry a receiver's type
     /// parameters through fields and method results on an incomplete edit.
-    pub(crate) fn nominal(&self, mut i: usize) -> Option<String> {
-        if matches!(self.kind(i), K::Mutable | K::Reference) {
+    pub(crate) fn nominal(&self, i: usize) -> Option<String> {
+        self.type_at(i, 0)
+            .map(|(t, _)| t.label())
+            .or_else(|| self.name(i))
+    }
+
+    /// Read a bounded type prefix without requiring a complete declaration.
+    /// Use the frontend's convention of appending the result to fn arguments.
+    pub(crate) fn type_at(&self, mut i: usize, depth: usize) -> Option<(Ty, usize)> {
+        if depth > 16 {
+            return None;
+        }
+        if self.kind(i) == K::Mutable {
             i += 1;
         }
+        let by_ref = self.kind(i) == K::Reference;
+        i += usize::from(by_ref);
         if self.kind(i + 1) == K::StaticReference && self.name(i)?.starts_with(char::is_lowercase) {
             i += 2;
         }
-        let mut name = self.name(i)?;
-        if self.kind(i + 1) == K::LBracket {
-            let mut depth = 0;
-            for t in self.tokens.iter().skip(i + 1).take(128) {
-                match t.kind {
-                    K::LBracket if depth < 12 => depth += 1,
-                    K::RBracket => depth -= 1,
-                    K::Identifier | K::Self_ | K::Comma => {}
-                    _ => return self.name(i),
-                }
-                name.push_str(&t.value);
-                if depth == 0 {
-                    return Some(name);
+        let mut ty = Ty::simple(&self.name(i)?);
+        i += 1;
+        let function = ty.is("fn") && self.kind(i) == K::LParen;
+        if function || self.kind(i) == K::LBracket {
+            let close = if function { K::RParen } else { K::RBracket };
+            i += 1;
+            while self.kind(i) != close {
+                let (arg, next) = self.type_at(i, depth + 1)?;
+                ty.1.push(arg);
+                i = next;
+                if self.kind(i) == K::Comma {
+                    i += 1;
+                } else if self.kind(i) != close {
+                    return None;
                 }
             }
-            return self.name(i);
+            i += 1;
+            if function {
+                if self.kind(i) == K::Arrow {
+                    let (result, next) = self.type_at(i + 1, depth + 1)?;
+                    ty.1.push(result);
+                    i = next;
+                } else {
+                    ty.1.push(Ty::simple("void"));
+                }
+            }
         }
-        Some(name)
+        if by_ref {
+            ty = Ty::of("Ref", ty);
+        }
+        Some((ty, i))
+    }
+
+    /// Split the outer list without treating commas in nested types,
+    /// expressions or callback bodies as argument boundaries.
+    pub(crate) fn slots(&self, open: usize, close: usize, pairs: &[Option<usize>]) -> Vec<usize> {
+        let mut slots = Vec::new();
+        let mut at = open + 1;
+        while at < close {
+            slots.push(at);
+            while at < close && self.kind(at) != K::Comma {
+                at = pairs
+                    .get(at)
+                    .copied()
+                    .flatten()
+                    .filter(|&end| end > at && end <= close)
+                    .unwrap_or(at)
+                    + 1;
+            }
+            at += 1;
+        }
+        slots
     }
 
     fn detail(&self, text: &Text, a: usize, b: usize) -> String {
@@ -257,6 +306,7 @@ impl Analysis {
             let mut comptime_receiver = false;
             let mut writable = false;
             let mut parameters = vec![];
+            let mut inputs = vec![];
             let mut visibility = local;
             let mut signature_end = None;
             let mut signature = None;
@@ -319,6 +369,12 @@ impl Analysis {
                         body = Some(stop);
                     }
                     if let Some(open) = (i + 1..stop).find(|&k| self.kind(k) == K::LParen) {
+                        if next == K::Identifier {
+                            parameters = (i + 2..open)
+                                .filter(|&k| self.kind(k) == K::TypeDeclaration)
+                                .filter_map(|k| self.name(k + 1))
+                                .collect();
+                        }
                         let close = pairs[open].filter(|&k| k <= stop).unwrap_or(stop);
                         // Mirror the parameter grammar without depending on
                         // a complete parameter list or a successful parse.
@@ -352,7 +408,20 @@ impl Analysis {
                         if self.kind(close + 1) == K::Colon {
                             ty = self.nominal(close + 2);
                         }
-                        let last = body.and_then(|b| pairs[b]).map_or_else(
+                        // Exclude function *types* from lexical bindings. A bare
+                        // parameter is valid only in a value expression.
+                        let literal = next == K::LParen
+                            && i > 0
+                            && matches!(
+                                self.kind(i - 1),
+                                K::AssignEqual
+                                    | K::LParen
+                                    | K::Comma
+                                    | K::Return
+                                    | K::Arrow
+                                    | K::LBracket
+                            );
+                        let mut last = body.and_then(|b| pairs[b]).map_or_else(
                             || {
                                 if body.is_some() {
                                     size
@@ -362,13 +431,34 @@ impl Analysis {
                             },
                             |k| start(&self.tokens[k]),
                         );
-                        for p in open + 1..close {
-                            if self.kind(p) != K::Identifier || self.kind(p + 1) != K::Colon {
+                        if literal && self.kind(close + 1) == K::Arrow {
+                            let mut end = close + 2;
+                            while end < stop
+                                && !matches!(self.kind(end), K::Comma | K::RParen | K::RBracket)
+                            {
+                                end = pairs[end].filter(|&k| k > end).unwrap_or(end) + 1;
+                            }
+                            last = start(&self.tokens[end.min(n)]);
+                        }
+                        for mut p in self.slots(open, close, pairs) {
+                            if self.kind(p) == K::Comptime {
+                                p += 1;
+                            }
+                            if self.kind(p) == K::Mutable {
+                                p += 1;
+                            }
+                            let annotated = self.kind(p + 1) == K::Colon;
+                            if self.kind(p) != K::Identifier || (!annotated && !literal) {
                                 continue;
+                            }
+                            if next == K::Identifier {
+                                inputs.push(
+                                    self.type_at(p + 2, 0).map(|(t, _)| t).unwrap_or_default(),
+                                );
                             }
                             let param = &self.tokens[p];
                             let selection = text.range(start(param), end(param));
-                            let nominal = self.nominal(p + 2);
+                            let nominal = annotated.then(|| self.nominal(p + 2)).flatten();
                             self.symbols.push(Symbol {
                                 name: param.value.clone(),
                                 docs: docs
@@ -391,7 +481,8 @@ impl Analysis {
                                 ),
                                 ty: nominal,
                                 parameters: vec![],
-                                writable: self.kind(p + 2) == K::Mutable
+                                inputs: vec![],
+                                writable: annotated && self.kind(p + 2) == K::Mutable
                                     || self.kind(p - 1) == K::Mutable,
                             });
                         }
@@ -555,6 +646,7 @@ impl Analysis {
                 comptime_receiver,
                 writable,
                 parameters,
+                inputs,
                 scope,
                 local: visibility,
                 selection: text.range(start(ident), end(ident)),

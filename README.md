@@ -4,6 +4,10 @@ This standalone Rust project implements LSP over stdio. The VS Code extension la
 
 The index selects the hosted or core prelude per package. Unsafe functions retain their qualifiers in completion, hover and signature help. Semantic checks diagnose calls outside an unsafe scope without compiling or loading C code. The native build validates the header and links the providers.
 
+## Callback inference
+
+An anonymous function can omit parameter and return annotations when the surrounding code supplies enough information. Hover over a callback parameter or one of its uses to see its inferred type. Go to Definition leads back to the parameter. The foreground index follows declared callback shapes, receiver arguments and generic substitutions during incomplete edits. The compiler worker checks the complete program, including overloads, constraints and return paths.
+
 ## Thread diagnostics
 
 The server links the compiler's entry and payload checks for `Thread::start` and its isolated specialization for `parallel`. The frontend records which member sites were checked on a pool worker. When a body is also checked as an ordinary function or through another project entry, the restricted completion set takes precedence. A resolved `thread_start` directly in a global initializer receives `LSP-THREAD-INIT` because the runtime rejects the operation with `EBUSY`. The editor never starts user threads.

@@ -729,3 +729,35 @@ fn locked_path_dependency_outside_the_workspace() {
     assert_eq!(fs::read(app.join("lmk.lock")).unwrap(), lock);
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn concrete_callback_facts_and_mismatches() {
+    let source="fn map[type T,type U](work:fn(T)=>U,v:T):U{return work(v);}\nfn main(){let value=map(fn(item)=>item as string, 42);}";
+    let report = single(source);
+    assert!(report["diagnostics"].is_null(), "{report}");
+    let line = source.lines().nth(1).unwrap();
+    for (offset, ty) in [
+        (line.find("item").unwrap(), "int"),
+        (line.rfind("item").unwrap(), "int"),
+        (line.find("value").unwrap(), "string"),
+    ] {
+        assert!(
+            report["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |fact| fact["range"]["start"] == json!({"line":1,"character":offset})
+                        && fact["types"] == json!([ty])
+                ),
+            "{report}"
+        );
+    }
+    let invalid = single("fn main(){let f:fn(int)=>string=fn(x)=>x;}");
+    assert!(
+        invalid["diagnostics"]
+            .to_string()
+            .contains("Expected string"),
+        "{invalid}"
+    );
+}

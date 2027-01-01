@@ -96,6 +96,21 @@ impl Workspace {
         }
 
         for (i, t) in ts.iter().enumerate() {
+            if t.kind == K::Let {
+                let name = i + 1 + usize::from(kind(i + 1) == K::Mutable);
+                if kind(name + 1) == K::Colon && kind(name + 2) == K::Function {
+                    if let Some((ty, eq)) = index.type_at(name + 2, 0) {
+                        if kind(eq) == K::AssignEqual {
+                            PartialCall {
+                                index,
+                                text,
+                                inferred: &mut inferred,
+                            }
+                            .callback(eq + 1, &ty);
+                        }
+                    }
+                }
+            }
             let prev = i.checked_sub(1).map_or(K::Eof, kind);
             if matches!(
                 prev,
@@ -194,6 +209,16 @@ impl Workspace {
                         continue;
                     };
                     if file == uri && sym.selection.start == pos {
+                        if let Some(ty) = inferred.get(&pos) {
+                            facts.insert(
+                                pos,
+                                Fact {
+                                    range: range(i),
+                                    types: vec![ty.label()],
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         if let Some(label) = sym
                             .ty
                             .as_deref()
@@ -255,15 +280,28 @@ impl Workspace {
                             Ty::simple(&sym.name)
                         }
                     } else if sym.kind == Kind::FUNCTION
-                        && kind(j) == K::LParen
+                        && matches!(kind(j), K::LParen | K::LBracket)
                         && entries.len() == 1
                     {
-                        let Some(close) = index.pairs[j] else {
+                        let mut call = PartialCall {
+                            index,
+                            text,
+                            inferred: &mut inferred,
+                        };
+                        let Some((result, next)) = call.resolve(sym, j, &Ty::default(), &[]) else {
                             continue;
                         };
-                        j = close + 1;
-                        let Some(result) = &sym.ty else { continue };
-                        Ty::from_label(result)
+                        j = next;
+                        facts.insert(
+                            pos,
+                            Fact {
+                                range: range(i),
+                                types: vec![result.label()],
+                                targets: vec![Location::new(file.clone(), sym.selection)],
+                                ..Default::default()
+                            },
+                        );
+                        result
                     } else {
                         continue;
                     }
@@ -374,27 +412,31 @@ impl Workspace {
                     writable = false;
                     continue;
                 }
-                let Some(result) = sym.ty.as_deref() else {
-                    break;
-                };
+                let result = sym.ty.as_deref();
                 // Repeated Self nesting can grow without bound in a partial
                 // expression. Defer unusually large types to the worker.
                 if ty.label().len() > 512 || j - i > 256 {
                     break;
                 }
-                ty = substitute(&Ty::from_label(result), &ty, names);
-                fact.types = vec![ty.label()];
-                j += 1;
                 if sym.kind == Kind::METHOD {
-                    if kind(j) != K::LParen {
+                    let mut call = PartialCall {
+                        index,
+                        text,
+                        inferred: &mut inferred,
+                    };
+                    let Some((result, next)) = call.resolve(sym, j + 1, &ty, names) else {
                         break;
-                    }
-                    let Some(close) = index.pairs[j] else { break };
-                    j = close + 1;
+                    };
+                    j = next;
+                    ty = result;
                     writable = false;
                 } else {
+                    let Some(result) = result else { break };
+                    ty = substitute(&Ty::from_label(result), &ty, names);
+                    j += 1;
                     writable &= sym.writable;
                 }
+                fact.types = vec![ty.label()];
             }
             // Type annotations are not writes to their type names.
             if prev == K::Colon {
@@ -454,5 +496,156 @@ impl Workspace {
             }
         }
         facts
+    }
+}
+
+/// Fill generic slots from structurally matching inputs. An inconsistent
+/// binding stays unresolved until the compiler reports the precise conflict.
+fn collect(pattern: &Ty, actual: &Ty, names: &[String], bindings: &mut HashMap<String, Ty>) {
+    if names.contains(&pattern.0) && pattern.1.is_empty() && actual.concrete() {
+        let entry = bindings
+            .entry(pattern.0.clone())
+            .or_insert_with(|| actual.clone());
+        if entry != actual {
+            *entry = Ty::default();
+        }
+    } else if pattern.0 == actual.0 && pattern.1.len() == actual.1.len() {
+        for (a, b) in pattern.1.iter().zip(&actual.1) {
+            collect(a, b, names, bindings);
+        }
+    }
+}
+
+/// Substitute simultaneously. A caller's type parameter may have the same
+/// spelling as a callee's without referring to the same declaration.
+fn apply(ty: &Ty, bindings: &HashMap<String, Ty>) -> Ty {
+    if let Some(value) = bindings.get(&ty.0) {
+        return value.clone();
+    }
+    Ty(
+        ty.0.clone(),
+        ty.1.iter().map(|a| apply(a, bindings)).collect(),
+    )
+}
+
+/// Best-effort evidence for calls in an unfinished buffer. Leave complex
+/// expressions and overload resolution to the isolated compiler worker.
+struct PartialCall<'a> {
+    index: &'a crate::analysis::Analysis,
+    text: &'a crate::text::Text,
+    inferred: &'a mut HashMap<Position, Ty>,
+}
+
+impl PartialCall<'_> {
+    fn simple(&self, i: usize) -> Option<Ty> {
+        let t = self.index.tokens.get(i)?;
+        Some(match t.kind {
+            K::LiteralInt => Ty::simple("int"),
+            K::LiteralString => Ty::simple("string"),
+            K::LiteralBoolean => Ty::simple("boolean"),
+            K::LiteralFloat => Ty::simple("float64"),
+            K::LiteralContext => Ty::simple("Context"),
+            K::Identifier => {
+                if self.index.tokens.get(i + 1)?.kind == K::LBrace {
+                    return Some(Ty::simple(&t.value));
+                }
+                let local = self
+                    .index
+                    .symbols
+                    .iter()
+                    .filter(|s| {
+                        s.kind == Kind::VARIABLE
+                            && s.name == t.value
+                            && s.local
+                                .as_ref()
+                                .is_some_and(|scope| scope.contains(&start(t)))
+                    })
+                    .max_by_key(|s| s.selection.start)?;
+                self.inferred
+                    .get(&local.selection.start)
+                    .cloned()
+                    .or_else(|| local.ty.as_deref().map(Ty::from_label))?
+            }
+            _ => return None,
+        })
+    }
+
+    /// Install parameter facts before scanning the body, even if the call's
+    /// closing parenthesis is still missing.
+    fn callback(&mut self, i: usize, ty: &Ty) -> Option<Ty> {
+        let ts = &self.index.tokens;
+        if !ty.is("fn") || ts.get(i)?.kind != K::Function || ts.get(i + 1)?.kind != K::LParen {
+            return None;
+        }
+        let close = self.index.pairs[i + 1]?;
+        let slots = self.index.slots(i + 1, close, &self.index.pairs);
+        let (_, inputs) = ty.1.split_last()?;
+        for (&p, t) in slots.iter().zip(inputs) {
+            if ts.get(p + 1)?.kind != K::Colon && t.concrete() {
+                self.inferred
+                    .insert(self.text.position(start(&ts[p])), t.clone());
+            }
+        }
+        match ts.get(close + 1)?.kind {
+            K::Colon => Some(self.index.type_at(close + 2, 0)?.0),
+            K::Arrow if matches!(ts.get(close + 3)?.kind, K::RParen | K::Comma | K::Semicolon) => {
+                self.simple(close + 2)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        sym: &Symbol,
+        at: usize,
+        owner: &Ty,
+        names: &[String],
+    ) -> Option<(Ty, usize)> {
+        let index = self.index;
+        let ts = &index.tokens;
+        let mut open = at;
+        let mut bindings = HashMap::new();
+        if ts.get(open)?.kind == K::LBracket {
+            let close = index.pairs[open]?;
+            for (key, i) in sym
+                .parameters
+                .iter()
+                .zip(index.slots(open, close, &index.pairs))
+            {
+                bindings.insert(key.clone(), index.type_at(i, 0)?.0);
+            }
+            open = close + 1;
+        }
+        if ts.get(open)?.kind != K::LParen {
+            return None;
+        }
+        let close = index.pairs[open].unwrap_or_else(|| ts.len() - 1);
+        let args = index.slots(open, close.min(open + 256), &index.pairs);
+        let inputs = sym
+            .inputs
+            .iter()
+            .map(|t| substitute(t, owner, names))
+            .collect::<Vec<_>>();
+        for (&i, t) in args.iter().zip(&inputs) {
+            if !sym.parameters.is_empty() && matches!(ts.get(i + 1)?.kind, K::Comma | K::RParen) {
+                if let Some(actual) = self.simple(i) {
+                    collect(t, &actual, &sym.parameters, &mut bindings);
+                }
+            }
+        }
+        for (&i, t) in args.iter().zip(&inputs) {
+            let shape = apply(t, &bindings);
+            if let Some(result) = self.callback(i, &shape) {
+                if let Some(target) = t.1.last() {
+                    collect(target, &result, &sym.parameters, &mut bindings);
+                }
+            }
+        }
+        let result = Ty::from_label(sym.ty.as_deref()?);
+        Some((
+            apply(&substitute(&result, owner, names), &bindings),
+            close + 1,
+        ))
     }
 }

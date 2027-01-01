@@ -676,3 +676,41 @@ fn self_resolves_through_partial_generic_chains() {
         assert_eq!(def["range"]["start"]["character"], 6);
     }
 }
+
+#[test]
+fn contextual_callback_bindings_survive_a_partial_body() {
+    let mut ws = Workspace::new(vec![], None);
+    let uri = "untitled:callback".parse::<Url>().unwrap();
+    let prefix="class Item { public value:int; } class Boxed[type T] { public fn visit(this, f:fn(T)) {} } fn visit[type T](f:fn(T), value:T) {} fn main(){let box:Boxed[Item]; ";
+    for tail in [
+        "box.visit(fn(item) => item.",
+        "visit[Item](fn(item) => item.",
+        "let read:fn(Item)=>int=fn(item)=>item.",
+        "box.visit(fn(item) {item.",
+    ] {
+        let source = format!("{prefix}{tail}");
+        let text = Text::new(source.clone());
+        let decl = text.position(source.find("item)").unwrap());
+        let use_site = text.position(source.rfind("item.").unwrap());
+        let end = text.position(source.len());
+        ws.open.insert(uri.clone(), Buffer { text, version: 1 });
+        ws.analyze(&uri);
+        let hover = ws.query("textDocument/hover", &uri, use_site);
+        assert!(hover.to_string().contains("item: Item"), "{tail} {hover}");
+        let definition = ws.query("textDocument/definition", &uri, use_site);
+        assert_eq!(
+            definition["range"]["start"],
+            serde_json::json!(decl),
+            "{tail}"
+        );
+        let completions = ws.query("textDocument/completion", &uri, end);
+        assert!(
+            completions
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["label"] == "value"),
+            "{tail} {completions}"
+        );
+    }
+}
