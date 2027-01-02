@@ -785,3 +785,28 @@ fn main(){
         "{issues:?}"
     );
 }
+
+/// Read and write callbacks infer different capabilities for the same payload.
+#[test]
+fn scoped_lock_access() {
+    let report = single(
+        r#"import "std:async/sync";
+fn main(){
+    let m = Mutex[int]::new(__local, 0);
+    m.withLock(fn(g) { g.set(g.get() + 1); });
+    let lock = RwLock[int]::new(__local, 1);
+    lock.withWrite(fn(g) { g.set(2); });
+    let n: int = lock.withRead(fn(g) => g.get());
+    lock.read().set(3);
+}"#,
+    );
+    let issues = report["diagnostics"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(
+        issues[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("RwLockReadGuard[int]::set"),
+        "{issues:?}"
+    );
+}
