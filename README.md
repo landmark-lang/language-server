@@ -14,6 +14,8 @@ The server links the compiler's entry and payload checks for `Thread::start` and
 
 The same check validates `SharedRef[T]` and `AtomicRef[T]` payloads before publication. It rejects nested loop-local handles and requires an explicit destination lifetime when materializing shared strings and arrays. Scalar reads are available to isolated workers. `OnceLock[T]` can be passed to dedicated threads, while `OnceCell[T]` remains local to one loop.
 
+For ABI 7 locks the server infers `MutexGuard[T]`, `RwLockReadGuard[T]` and `RwLockWriteGuard[T]` in callbacks. Only the exclusive guards support `set(value)`. All three try methods return optional guards.
+
 ## Build and test
 
 Keep `compiler`, `std`, `lib`, `language-server` and `vscode-extension` alongside each other. From this directory, use a current stable Rust toolchain.
